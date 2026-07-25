@@ -1,0 +1,638 @@
+"""
+AKO_cluster_guardian_agent — 守护进程入口
+启动方式: 由 ako_hub 通过 subprocess.Popen 自动拉起
+参数: --mode=daemon --parent=ako_hub
+
+Guardian 不独立启动 HTTP 端口，通过 IPC（管道/共享内存）与 ako_hub 通信。
+日间空闲时仅发送 IPC 心跳（30秒一次）。
+"""
+import sys
+import os
+import json
+import time
+import signal
+import argparse
+import threading
+import struct
+import io
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, List, Optional
+
+SOURCE_DIR = Path(__file__).resolve().parent
+REGISTRY_AGENTS_DIR = Path(r"D:\AKO_registry_agent\registry_db\agents")
+CLINIC_DIAGNOSIS_QUEUE_DIR = Path(r"D:\AKO_clinic_agent\interface\diagnosis_queue")
+CLINIC_INBOX_DIR = Path(r"D:\AKO_clinic_agent\inbox")
+GIT_METADATA_CACHE = Path(r"D:\AKO_Hub\git_metadata_cache.json")
+
+# ── IPC 路径常量 ─────────────────────────────────────────────────────
+GUARDIAN_PIPE_PATH = Path(r"D:\AKO_Hub\system\pipes\guardian_ipc.pipe")
+GUARDIAN_SHM_PATH = Path(r"D:\AKO_Hub\system\shm\guardian_status.json")
+
+
+def _load_yaml_rules() -> Dict[str, Any]:
+    import yaml
+    rules_path = SOURCE_DIR / "config" / "guardian_inspection_rules.yaml"
+    if rules_path.exists():
+        with open(rules_path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    return {}
+
+
+def _load_output_schema() -> Dict[str, Any]:
+    schema_path = SOURCE_DIR / "config" / "guardian_output_schema.json"
+    if schema_path.exists():
+        with open(schema_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def _generate_request_id(date_str: str, seq: int) -> str:
+    return f"REQ-{date_str}-{seq:03d}"
+
+
+def _generate_alert_id(date_str: str, seq: int) -> str:
+    return f"ALERT-{date_str}-{seq:03d}"
+
+
+def _inspect_checkup_period(agents: List[Dict], date_str: str, seq: int) -> List[Dict]:
+    """INS-001: 体检周期检查 — 超过7天未体检 → REQ
+    
+    修复记录 (2026-07-25):
+    - 字段名修正: last_diagnosis_date -> health.last_diagnosis（嵌套字段）
+    - 时区统一: 使用北京时间 (UTC+8) 进行比较
+    """
+    results = []
+    beijing_tz = timezone(timedelta(hours=8))
+    now_beijing = datetime.now(beijing_tz)
+    threshold = now_beijing - timedelta(days=7)
+    
+    for agent in agents:
+        # 只检查 active 状态的 Agent（standby/incubating 不触发体检预约）
+        if agent.get("status") not in ("active", None):
+            continue
+        
+        # 修复：从嵌套的 health 对象中读取 last_diagnosis
+        health = agent.get("health", {})
+        last_diag = health.get("last_diagnosis", "") if isinstance(health, dict) else ""
+        
+        if not last_diag:
+            # 无诊断记录的 active Agent，视为需要首次体检
+            agent_name = agent.get("agent_id", "unknown")
+            results.append({
+                "request_id": _generate_request_id(date_str, seq + len(results) + 1),
+                "request_type": "scheduled_scan",
+                "trigger_source": "AKO_cluster_guardian_agent",
+                "trigger_reason": f"Agent {agent_name} 尚未进行过诊断，请安排首次体检"[:100],
+                "target": {
+                    "agent_name": agent_name,
+                    "scan_scope": "full",
+                    "priority": "normal"
+                },
+                "requested_at": now_beijing.isoformat()
+            })
+            continue
+        
+        try:
+            # 统一使用北京时间解析和比较
+            last_diag_dt = datetime.fromisoformat(last_diag)
+            # 如果时间无时区信息，假设为北京时间
+            if last_diag_dt.tzinfo is None:
+                last_diag_dt = last_diag_dt.replace(tzinfo=beijing_tz)
+            
+            if last_diag_dt < threshold:
+                agent_name = agent.get("agent_id", "unknown")
+                days_overdue = (now_beijing - last_diag_dt).days
+                results.append({
+                    "request_id": _generate_request_id(date_str, seq + len(results) + 1),
+                    "request_type": "scheduled_scan",
+                    "trigger_source": "AKO_cluster_guardian_agent",
+                    "trigger_reason": f"Agent {agent_name} 超过{days_overdue}天未诊断，请安排体检"[:100],
+                    "target": {
+                        "agent_name": agent_name,
+                        "scan_scope": "full",
+                        "priority": "normal"
+                    },
+                    "requested_at": now_beijing.isoformat()
+                })
+        except (ValueError, TypeError):
+            continue
+    return results
+
+
+def _inspect_clinic_backlog(date_str: str, seq: int) -> List[Dict]:
+    """INS-002: Clinic 队列积压检查"""
+    results = []
+    if CLINIC_DIAGNOSIS_QUEUE_DIR.exists():
+        queue_files = list(CLINIC_DIAGNOSIS_QUEUE_DIR.glob("DS-*.json"))
+        pending_count = len(queue_files)
+        if pending_count > 5:
+            results.append({
+                "alert_id": _generate_alert_id(date_str, seq + len(results) + 1),
+                "alert_type": "clinic_backlog",
+                "severity": "critical",
+                "message": f"Clinic诊断队列积压{pending_count}份，可能卡死",
+                "action_required": "人工检查Clinic运行状态"
+            })
+    return results
+
+
+def _inspect_blocked_agents(agents: List[Dict], date_str: str, seq: int) -> List[Dict]:
+    """INS-003: 阻断超期检查
+    
+    修复记录 (2026-07-25):
+    - 字段名修正: health_status -> health.status（嵌套字段）
+    - 时区统一: 使用北京时间 (UTC+8) 进行比较
+    """
+    results = []
+    beijing_tz = timezone(timedelta(hours=8))
+    now_beijing = datetime.now(beijing_tz)
+    
+    for agent in agents:
+        # 修复：从嵌套的 health 对象中读取 status
+        health = agent.get("health", {})
+        health_status = health.get("status", "") if isinstance(health, dict) else ""
+        
+        if health_status != "blocked":
+            continue
+        
+        blocked_at = agent.get("blocked_at", agent.get("status_changed_at", ""))
+        if not blocked_at:
+            continue
+        
+        try:
+            blocked_dt = datetime.fromisoformat(blocked_at)
+            if blocked_dt.tzinfo is None:
+                blocked_dt = blocked_dt.replace(tzinfo=beijing_tz)
+            
+            duration_hours = (now_beijing - blocked_dt).total_seconds() / 3600
+            if duration_hours > 24:
+                agent_name = agent.get("agent_id", "unknown")
+                results.append({
+                    "alert_id": _generate_alert_id(date_str, seq + len(results) + 1),
+                    "alert_type": "blocked_overtime",
+                    "severity": "critical",
+                    "message": f"Agent {agent_name} 被阻断超24小时，请人工裁决",
+                    "action_required": f"人工裁决 Agent {agent_name}：解除阻断 / 永久下线 / 移交治疗科"
+                })
+        except (ValueError, TypeError):
+            continue
+    return results
+
+
+def _inspect_quarantined_agents(agents: List[Dict], date_str: str, seq: int) -> List[Dict]:
+    """INS-004: 隔离超期检查
+    
+    修复记录 (2026-07-25):
+    - 字段名修正: health_status -> health.status（嵌套字段）
+    - 时区统一: 使用北京时间 (UTC+8) 进行比较
+    """
+    results = []
+    beijing_tz = timezone(timedelta(hours=8))
+    now_beijing = datetime.now(beijing_tz)
+    
+    for agent in agents:
+        # 修复：从嵌套的 health 对象中读取 status
+        health = agent.get("health", {})
+        health_status = health.get("status", "") if isinstance(health, dict) else ""
+        
+        if health_status != "quarantine":
+            continue
+        
+        quarantined_at = agent.get("quarantined_at", agent.get("status_changed_at", ""))
+        if not quarantined_at:
+            continue
+        
+        try:
+            quarantined_dt = datetime.fromisoformat(quarantined_at)
+            if quarantined_dt.tzinfo is None:
+                quarantined_dt = quarantined_dt.replace(tzinfo=beijing_tz)
+            
+            duration_hours = (now_beijing - quarantined_dt).total_seconds() / 3600
+            if duration_hours > 72:
+                agent_name = agent.get("agent_id", "unknown")
+                results.append({
+                    "alert_id": _generate_alert_id(date_str, seq + len(results) + 1),
+                    "alert_type": "quarantine_overtime",
+                    "severity": "warning",
+                    "message": f"Agent {agent_name} 被隔离超72小时，请人工裁决",
+                    "action_required": f"人工裁决 Agent {agent_name}：解除隔离 / 延长隔离 / 转为阻断"
+                })
+        except (ValueError, TypeError):
+            continue
+    return results
+
+
+def _inspect_spot_check(date_str: str, seq: int) -> List[Dict]:
+    """INS-005: 诊断书挂牌抽查"""
+    import random
+    results = []
+    if not CLINIC_DIAGNOSIS_QUEUE_DIR.exists():
+        return results
+    queue_files = list(CLINIC_DIAGNOSIS_QUEUE_DIR.glob("DS-*.json"))
+    if not queue_files:
+        return results
+    sample_size = max(1, int(len(queue_files) * 0.05))
+    sample = random.sample(queue_files, min(sample_size, len(queue_files)))
+    violations = []
+    for f in sample:
+        stat = f.stat()
+        if not f.name.startswith("DS-") or not f.name.endswith(".json"):
+            violations.append(f"{f.name} (命名格式违规)")
+        if stat.st_size == 0:
+            violations.append(f"{f.name} (文件大小为0)")
+        elif stat.st_size > 50 * 1024 * 1024:
+            violations.append(f"{f.name} (文件超过50MB)")
+        if stat.st_mtime < stat.st_ctime - 1:
+            violations.append(f"{f.name} (修改时间异常)")
+    if violations:
+        results.append({
+            "alert_id": _generate_alert_id(date_str, seq + len(results) + 1),
+            "alert_type": "diagnosis_spot_check",
+            "severity": "warning",
+            "message": f"Clinic病理科输出命名或元数据违规({len(violations)}项)，请检查",
+            "action_required": f"抽查发现违规: {'; '.join(violations[:5])}"
+        })
+    return results
+
+
+def _inspect_git_fix_branches(date_str: str, seq: int) -> List[Dict]:
+    """INS-006: Git 修复分支残留检查"""
+    results = []
+    if not GIT_METADATA_CACHE.exists():
+        return results
+    try:
+        with open(GIT_METADATA_CACHE, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+        branches = cache.get("branches", [])
+        now = datetime.now(timezone.utc)
+        for branch in branches:
+            if not branch.get("name", "").startswith("fix"):
+                continue
+            if branch.get("merged", True):
+                continue
+            if branch.get("cleanup_status") == "branch_deleted":
+                continue
+            created_at = branch.get("created_at", "")
+            if not created_at:
+                continue
+            try:
+                created_dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                age_days = (now - created_dt).days
+                if age_days > 7:
+                    branch_name = branch["name"]
+                    results.append({
+                        "alert_id": _generate_alert_id(date_str, seq + len(results) + 1),
+                        "alert_type": "git_fix_branch_stale",
+                        "severity": "warning",
+                        "message": f"修复分支 {branch_name} 残留超7天未合并，请清理",
+                        "action_required": f"清理分支 {branch_name}：git branch -d {branch_name} 或手动合并后删除"
+                    })
+            except (ValueError, TypeError):
+                continue
+    except (json.JSONDecodeError, IOError):
+        pass
+    return results
+
+
+def _inspect_standby_activation(agents: List[Dict], date_str: str, seq: int) -> List[Dict]:
+    """INS-007: 待命 Agent 激活到期检查
+    
+    修复记录 (2026-07-25):
+    - Bug修复: 时区比较统一使用北京时间，避免 UTC vs 北京时间导致的误报
+    - 说明: expected_activation 字段格式为 "YYYY-MM-DD" 或 "ongoing"，需统一用北京时区解析
+    """
+    results = []
+    beijing_tz = timezone(timedelta(hours=8))
+    today_beijing = datetime.now(beijing_tz).date()
+    
+    for agent in agents:
+        if agent.get("status") != "standby":
+            continue
+        
+        biz_cycle = agent.get("business_cycle", {})
+        expected = biz_cycle.get("expected_activation", "")
+        
+        # "ongoing" 表示持续运行，无需检查激活时间
+        if not expected or expected == "ongoing":
+            continue
+        
+        try:
+            # expected_activation 格式为 "YYYY-MM-DD"，解析为北京时区的日期
+            expected_date = datetime.strptime(expected, "%Y-%m-%d").date()
+            
+            if expected_date < today_beijing:
+                agent_name = agent.get("agent_id", "unknown")
+                results.append({
+                    "alert_id": _generate_alert_id(date_str, seq + len(results) + 1),
+                    "alert_type": "standby_activation_expired",
+                    "severity": "info",
+                    "message": f"Agent {agent_name} 预计激活时间已到期，请确认延期或激活",
+                    "action_required": f"确认 Agent {agent_name}：延期 / 立即激活 / 移除待命"
+                })
+        except (ValueError, TypeError):
+            continue
+    return results
+
+
+def _write_output(outputs: List[Dict], output_dir: Path) -> Dict[str, int]:
+    """将巡检结果写入 request_queue 或 alert_queue。"""
+    request_queue = output_dir / "request_queue"
+    alert_queue = output_dir / "alert_queue"
+    request_queue.mkdir(parents=True, exist_ok=True)
+    alert_queue.mkdir(parents=True, exist_ok=True)
+    req_count = 0
+    alert_count = 0
+    for item in outputs:
+        if "request_id" in item:
+            filename = f"{item['request_id']}.json"
+            filepath = request_queue / filename
+            filepath.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
+            req_count += 1
+            if CLINIC_INBOX_DIR.exists():
+                inbox_file = CLINIC_INBOX_DIR / filename
+                inbox_file.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif "alert_id" in item:
+            filename = f"{item['alert_id']}.json"
+            filepath = alert_queue / filename
+            filepath.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
+            alert_count += 1
+    return {"requests_written": req_count, "alerts_written": alert_count}
+
+
+def _load_agents_from_registry() -> List[Dict]:
+    """从 Registry 加载 Agent 列表（只读）。
+    
+    修复记录 (2026-07-25):
+    - Bug修复: Registry 实际结构为扁平化 JSON 文件（registry_db/agents/*.json）
+              而非原代码期望的子目录结构（{agent_id}/agent_info.json）
+    - 现直接遍历 registry_db/agents/*.json 文件加载
+    """
+    agents = []
+    if REGISTRY_AGENTS_DIR.exists():
+        # 修复：遍历所有 *.json 文件（扁平化结构）
+        for agent_file in REGISTRY_AGENTS_DIR.glob("*.json"):
+            # 跳过 .gitkeep 等非 Agent 文件
+            if agent_file.name.startswith("."):
+                continue
+            try:
+                agent_data = json.loads(agent_file.read_text(encoding="utf-8"))
+                # 确保有 agent_id 字段
+                if isinstance(agent_data, dict) and agent_data.get("agent_id"):
+                    agents.append(agent_data)
+            except (json.JSONDecodeError, IOError) as e:
+                # 记录解析错误但不中断加载
+                print(f"[Guardian] 警告: 无法解析 {agent_file.name}: {e}")
+                pass
+    return agents
+
+
+def run_full_inspection(output_dir: Path) -> Dict[str, Any]:
+    """执行全量巡检（7 条规则）。"""
+    date_str = datetime.now().strftime("%Y%m%d")
+    all_outputs: List[Dict] = []
+    seq = 0
+    agents = _load_agents_from_registry()
+
+    # INS-001: 体检周期检查
+    reqs = _inspect_checkup_period(agents, date_str, seq)
+    all_outputs.extend(reqs)
+    seq += len(reqs)
+
+    # INS-002: Clinic 队列积压
+    alerts = _inspect_clinic_backlog(date_str, seq)
+    all_outputs.extend(alerts)
+    seq += len(alerts)
+
+    # INS-003: 阻断超期
+    alerts = _inspect_blocked_agents(agents, date_str, seq)
+    all_outputs.extend(alerts)
+    seq += len(alerts)
+
+    # INS-004: 隔离超期
+    alerts = _inspect_quarantined_agents(agents, date_str, seq)
+    all_outputs.extend(alerts)
+    seq += len(alerts)
+
+    # INS-005: 诊断书挂牌抽查
+    alerts = _inspect_spot_check(date_str, seq)
+    all_outputs.extend(alerts)
+    seq += len(alerts)
+
+    # INS-006: Git 分支残留
+    alerts = _inspect_git_fix_branches(date_str, seq)
+    all_outputs.extend(alerts)
+    seq += len(alerts)
+
+    # INS-007: 待命 Agent 激活到期
+    alerts = _inspect_standby_activation(agents, date_str, seq)
+    all_outputs.extend(alerts)
+    seq += len(alerts)
+
+    counts = _write_output(all_outputs, output_dir)
+
+    summary = {
+        "timestamp": datetime.now(timezone(timedelta(hours=8))).isoformat(),
+        "agent_id": "AKO_cluster_guardian_agent",
+        "version": "1.1",
+        "inspections_run": 7,
+        "requests_generated": counts["requests_written"],
+        "alerts_generated": counts["alerts_written"],
+        "registry_agents_scanned": len(agents),
+    }
+
+    summary_file = output_dir / f"guardian_run_{date_str}.json"
+    summary_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return summary
+
+
+# ── IPC 通信层 ───────────────────────────────────────────────────────
+
+def _ensure_ipc_dirs():
+    """确保 IPC 目录存在。"""
+    GUARDIAN_PIPE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    GUARDIAN_SHM_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _write_status_shm(status: Dict[str, Any]):
+    """写入共享状态到 JSON 文件（模拟共享内存）。"""
+    _ensure_ipc_dirs()
+    GUARDIAN_SHM_PATH.write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
+
+
+def _read_command() -> Optional[str]:
+    """从管道文件读取 hub 发出的指令。"""
+    if GUARDIAN_PIPE_PATH.exists():
+        try:
+            raw = GUARDIAN_PIPE_PATH.read_text(encoding="utf-8").strip()
+            return raw if raw else None
+        except Exception:
+            return None
+    return None
+
+
+def _clear_command():
+    """清除指令文件。"""
+    if GUARDIAN_PIPE_PATH.exists():
+        GUARDIAN_PIPE_PATH.write_text("", encoding="utf-8")
+
+
+# ── 调度器 ───────────────────────────────────────────────────────────
+
+# 定时任务配置：
+# - discovery_scan:  cron(hour=0, minute=30)     ← 调整：每日 00:30
+# - hook_0100:       cron(hour=1, minute=0)       ← 不变
+# - hook_0200:       cron(hour=2, minute=0)       ← 不变
+# - hook_0300:       cron(hour=3, minute=0)       ← 不变
+# - hook_0400:       cron(hour=4, minute=0)       ← 不变
+# - hook_sunday_0200: cron(day=周日, hour=2, minute=0) ← 不变
+# - idle_heartbeat:  每 30 秒（日间空闲 IPC 心跳）
+
+HOOK_SCHEDULE = [
+    {"name": "discovery_scan",    "hour": 0,  "minute": 30, "day_of_week": None},
+    {"name": "hook_0100",         "hour": 1,  "minute": 0,  "day_of_week": None},
+    {"name": "hook_0200",         "hour": 2,  "minute": 0,  "day_of_week": None},
+    {"name": "hook_0300",         "hour": 3,  "minute": 0,  "day_of_week": None},
+    {"name": "hook_0400",         "hour": 4,  "minute": 0,  "day_of_week": None},
+    {"name": "hook_sunday_0200",  "hour": 2,  "minute": 0,  "day_of_week": 6},  # Sunday=6
+]
+
+
+def _should_run_hook(hook: Dict, now: datetime) -> bool:
+    """判断当前是否应该触发某个钩子。"""
+    if hook["day_of_week"] is not None:
+        if now.weekday() != hook["day_of_week"]:
+            return False
+    return now.hour == hook["hour"] and now.minute == hook["minute"]
+
+
+def _hook_last_run_file(hook_name: str) -> Path:
+    return Path(r"D:\AKO_Hub\system\guardian_state") / f"{hook_name}_last.txt"
+
+
+def _has_run_today(hook_name: str, today_str: str) -> bool:
+    """检查今天是否已经运行过该钩子。"""
+    f = _hook_last_run_file(hook_name)
+    if f.exists():
+        return f.read_text(encoding="utf-8").strip() == today_str
+    return False
+
+
+def _mark_run_today(hook_name: str, today_str: str):
+    """标记今天已运行该钩子。"""
+    f = _hook_last_run_file(hook_name)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(today_str, encoding="utf-8")
+
+
+# ── 主循环 ───────────────────────────────────────────────────────────
+
+def daemon_loop(parent_name: str = "ako_hub"):
+    """守护进程主循环。"""
+    print(f"[Guardian] 守护进程启动 (parent={parent_name}, pid={os.getpid()})")
+    _ensure_ipc_dirs()
+
+    output_dir = SOURCE_DIR / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    heartbeat_interval = 30  # 心跳间隔（秒）
+    last_heartbeat = 0.0
+    running = True
+
+    # 信号处理：优雅退出
+    def _shutdown(signum, frame):
+        nonlocal running
+        print(f"[Guardian] 收到信号 {signum}，正在退出...")
+        running = False
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    while running:
+        try:
+            now = datetime.now()
+            today_str = now.strftime("%Y%m%d")
+            timestamp = now.isoformat()
+            minute_of_day = now.hour * 60 + now.minute
+
+            # 1. 检查定时钩子
+            for hook in HOOK_SCHEDULE:
+                if _should_run_hook(hook, now) and not _has_run_today(hook["name"], today_str):
+                    print(f"[Guardian] 触发钩子: {hook['name']} at {timestamp}")
+                    summary = run_full_inspection(output_dir)
+                    _mark_run_today(hook["name"], today_str)
+                    print(f"[Guardian] {hook['name']} 完成: 预约单{summary.get('requests_generated',0)}, "
+                          f"告警{summary.get('alerts_generated',0)}")
+
+            # 2. 检查 Hub 指令（IPC 管道）
+            cmd = _read_command()
+            if cmd:
+                _clear_command()
+                if cmd == "inspect":
+                    print(f"[Guardian] 收到 Hub 指令: inspect")
+                    run_full_inspection(output_dir)
+                elif cmd == "status":
+                    print(f"[Guardian] 收到 Hub 指令: status")
+                elif cmd == "shutdown":
+                    print(f"[Guardian] 收到 Hub 指令: shutdown")
+                    running = False
+                    break
+
+            # 3. 发送 IPC 心跳
+            if time.time() - last_heartbeat >= heartbeat_interval:
+                status = {
+                    "agent_id": "AKO_cluster_guardian_agent",
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "parent": parent_name,
+                    "mode": "daemon",
+                    "timestamp": timestamp,
+                    "last_inspection": today_str,
+                }
+                _write_status_shm(status)
+                last_heartbeat = time.time()
+
+            # 4. 睡眠 (1 秒轮询粒度，达到 cron 级别精度)
+            time.sleep(1)
+
+        except KeyboardInterrupt:
+            print("[Guardian] 键盘中断，退出")
+            running = False
+            break
+        except Exception as e:
+            print(f"[Guardian] 循环异常: {e}")
+            time.sleep(5)
+
+    # 退出前写入离线状态
+    _write_status_shm({
+        "agent_id": "AKO_cluster_guardian_agent",
+        "status": "stopped",
+        "pid": os.getpid(),
+        "timestamp": datetime.now().isoformat(),
+    })
+    print("[Guardian] 守护进程已退出")
+
+
+# ── 入口 ─────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="AKO_cluster_guardian_agent 守护进程")
+    parser.add_argument("--mode", default="daemon", choices=["daemon", "once"],
+                        help="运行模式: daemon (守护进程) / once (单次巡检)")
+    parser.add_argument("--parent", default="ako_hub",
+                        help="父进程名称")
+    parser.add_argument("--action", default="inspect",
+                        help="单次模式下的操作")
+    args = parser.parse_args()
+
+    if args.mode == "once":
+        output_dir = SOURCE_DIR / "output"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        result = run_full_inspection(output_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        daemon_loop(parent_name=args.parent)
+
+
+if __name__ == "__main__":
+    main()
