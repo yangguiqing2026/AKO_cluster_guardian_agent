@@ -336,27 +336,37 @@ def _inspect_standby_activation(agents: List[Dict], date_str: str, seq: int) -> 
 
 
 def _write_output(outputs: List[Dict], output_dir: Path) -> Dict[str, int]:
-    """将巡检结果写入 request_queue 或 alert_queue。"""
+    """将巡检结果写入 request_queue 或 alert_queue。
+    
+    修复记录 (2026-07-25):
+    - Clinic inbox 目录不存在时跳过同步（而非静默失败）
+    """
     request_queue = output_dir / "request_queue"
     alert_queue = output_dir / "alert_queue"
     request_queue.mkdir(parents=True, exist_ok=True)
     alert_queue.mkdir(parents=True, exist_ok=True)
+    
     req_count = 0
     alert_count = 0
+    
     for item in outputs:
         if "request_id" in item:
             filename = f"{item['request_id']}.json"
             filepath = request_queue / filename
             filepath.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
             req_count += 1
+            
+            # 同步到 Clinic inbox（如果存在）
             if CLINIC_INBOX_DIR.exists():
                 inbox_file = CLINIC_INBOX_DIR / filename
                 inbox_file.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
+            
         elif "alert_id" in item:
             filename = f"{item['alert_id']}.json"
             filepath = alert_queue / filename
             filepath.write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
             alert_count += 1
+    
     return {"requests_written": req_count, "alerts_written": alert_count}
 
 
@@ -367,6 +377,7 @@ def _load_agents_from_registry() -> List[Dict]:
     - Bug修复: Registry 实际结构为扁平化 JSON 文件（registry_db/agents/*.json）
               而非原代码期望的子目录结构（{agent_id}/agent_info.json）
     - 现直接遍历 registry_db/agents/*.json 文件加载
+    - 修复: 支持 UTF-8 BOM 格式的 JSON 文件（PowerShell ConvertTo-Json 默认带 BOM）
     """
     agents = []
     if REGISTRY_AGENTS_DIR.exists():
@@ -376,7 +387,9 @@ def _load_agents_from_registry() -> List[Dict]:
             if agent_file.name.startswith("."):
                 continue
             try:
-                agent_data = json.loads(agent_file.read_text(encoding="utf-8"))
+                # 修复: 支持 UTF-8 BOM（PowerShell 输出）和普通 UTF-8
+                content = agent_file.read_text(encoding="utf-8-sig")
+                agent_data = json.loads(content)
                 # 确保有 agent_id 字段
                 if isinstance(agent_data, dict) and agent_data.get("agent_id"):
                     agents.append(agent_data)
