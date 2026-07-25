@@ -1,0 +1,77 @@
+{
+  "agent_id": "AKO_cluster_guardian_agent",
+  "name": "AKO Cluster 纪委巡检 Agent",
+  "version": "1.1",
+  "author": "AKO_studio",
+  "registered_at": "2026-07-25",
+  "description": "Agent 集群外部巡检与行政监督：体检周期巡检、Clinic 队列积压检查、阻断/隔离超期告警、诊断书挂牌抽查、Git 修复分支残留检查、待命 Agent 激活到期检查",
+  "hub_integration": {
+    "routing": {
+      "type": "cron_only",
+      "note": "Guardian 不响应关键词路由，仅由 cron 定时驱动（建议每 10 分钟）"
+    },
+    "input_channels": {
+      "registry_db": {
+        "path": "AKO_registry_agent/registry_db/agents/",
+        "mode": "read_only",
+        "description": "扫描 Agent 心跳、诊断日期、健康状态"
+      },
+      "diagnosis_queue": {
+        "path": "AKO_clinic_agent/interface/diagnosis_queue/",
+        "mode": "metadata_only",
+        "description": "数队列文件数 + 挂牌抽查文件名/元数据，不读 DS-*.json 内容"
+      },
+      "treatment_log": {
+        "path": "AKO_clinic_agent/interface/treatment_log/",
+        "mode": "file_list_only",
+        "description": "检查治疗日志是否存在"
+      },
+      "git_metadata_cache": {
+        "path": "AKO_hub/git_metadata_cache.json",
+        "mode": "read_only",
+        "description": "检查 fix 分支残留状态"
+      }
+    },
+    "output_channels": {
+      "scan_request": {
+        "target": "AKO_clinic_agent/inbox/",
+        "format": "REQ-YYYYMMDD-NNN.json",
+        "via": "AKO_hub file_bus 转发"
+      },
+      "alert": {
+        "target": "AKO_hub review_queue + 桌面弹窗 + 邮件",
+        "format": "ALERT-YYYYMMDD-NNN.json",
+        "obsidian_tasks_compatible": true,
+        "via": "AKO_hub alert_engine + 复用 netwatch 邮件通道"
+      }
+    },
+    "dependencies": [
+      "AKO_registry_agent",
+      "AKO_clinic_agent",
+      "AKO_netwatch_agent"
+    ],
+    "rate_limit": {
+      "max_req_per_minute": 6,
+      "burst_allowance": 2
+    }
+  },
+  "output_constraints": {
+    "allowed_types": ["scan_request", "alert"],
+    "forbidden_content": [
+      "诊断内容",
+      "代码分析",
+      "修复建议",
+      "LLM 判断"
+    ]
+  },
+  "inspection_rules_count": 7,
+  "inspection_rules_ids": [
+    "INS-001",
+    "INS-002",
+    "INS-003",
+    "INS-004",
+    "INS-005",
+    "INS-006",
+    "INS-007"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "$schema": "AKO_guardian_output_v1.1",
+  "meta": {
+    "author": "AKO_studio",
+    "version": "1.1",
+    "date": "2026-07-25"
+  },
+  "allowed_output_types": ["scan_request", "alert"],
+  "forbidden_content_patterns": [
+    "发现.*bug",
+    "发现.*漏洞",
+    "发现.*错误",
+    "建议.*修改.*代码",
+    "建议.*修复.*第.*行",
+    "诊断.*结果",
+    "三LLM.*一致",
+    "confidence.*0\\.",
+    "函数.*应该.*拆分",
+    "存在.*安全隐患"
+  ],
+  "scan_request_schema": {
+    "filename_pattern": "REQ-YYYYMMDD-NNN.json",
+    "required_fields": [
+      "request_id",
+      "request_type",
+      "trigger_source",
+      "trigger_reason",
+      "target",
+      "requested_at"
+    ],
+    "forbidden_fields": [
+      "findings",
+      "severity",
+      "diagnosis",
+      "suggested_fix",
+      "confidence"
+    ],
+    "trigger_reason_max_length": 100,
+    "template": "Agent {name} 超过{N}天未诊断，请安排体检"
+  },
+  "alert_schema": {
+    "filename_pattern": "ALERT-YYYYMMDD-NNN.json",
+    "required_fields": [
+      "alert_id",
+      "alert_type",
+      "severity",
+      "message",
+      "action_required"
+    ],
+    "max_length": 200,
+    "severity_enum": ["critical", "warning", "info"],
+    "obsidian_tasks_format": true
+  }
+}

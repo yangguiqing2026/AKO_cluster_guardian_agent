@@ -1,0 +1,70 @@
+meta:
+  author: "AKO_studio"
+  version: "1.1"
+  date: "2026-07-25"
+
+rate_limit:
+  max_req_per_minute: 6
+  burst_allowance: 2
+  note: "防止凌晨2:00风暴，令牌桶节流"
+
+inspection_rules:
+  - name: "体检周期检查"
+    id: "INS-001"
+    target: "AKO_registry_agent/registry_db/agents/"
+    condition: "active_agent.last_diagnosis_date > 7 days ago"
+    action: "submit_scan_request"
+    output_format: "REQ-*.json"
+    severity: "warning"
+    note: "向Clinic发体检预约单，不直接诊断"
+
+  - name: "Clinic队列积压检查"
+    id: "INS-002"
+    target: "AKO_clinic_agent/interface/diagnosis_queue/"
+    condition: "pending_count > 5"
+    action: "alert_admin"
+    severity: "critical"
+    message: "Clinic诊断队列积压{N}份，可能卡死，请人工检查"
+
+  - name: "阻断超期检查"
+    id: "INS-003"
+    target: "AKO_registry_agent/registry_db/agents/"
+    condition: "health_status == blocked AND duration > 24 hours"
+    action: "escalate_alert"
+    severity: "critical"
+    message: "Agent {name} 被阻断超24小时，请人工裁决"
+
+  - name: "隔离超期检查"
+    id: "INS-004"
+    target: "AKO_registry_agent/registry_db/agents/"
+    condition: "health_status == quarantine AND duration > 72 hours"
+    action: "escalate_alert"
+    severity: "warning"
+    message: "Agent {name} 被隔离超72小时，请人工裁决"
+
+  - name: "诊断书挂牌抽查"
+    id: "INS-005"
+    target: "AKO_clinic_agent/interface/diagnosis_queue/"
+    condition: "random_sample(5%)"
+    action: "validate_naming_and_metadata"
+    on_violation: "alert_admin"
+    severity: "warning"
+    message: "Clinic病理科输出命名或元数据违规，请检查"
+    note: "v1.1修正：只查文件名和元数据（大小、修改时间），不读内容"
+
+  - name: "Git修复分支残留检查"
+    id: "INS-006"
+    target: "AKO_hub/git_metadata_cache.json"
+    condition: "fix branch exists AND merged == false AND age > 7 days AND cleanup_status != branch_deleted"
+    action: "alert_admin"
+    severity: "warning"
+    message: "修复分支 {branch_name} 残留超7天未合并，请清理"
+    note: "v1.1修正：读取AKO_hub缓存，不直接感知Git CLI"
+
+  - name: "待命Agent激活到期检查"
+    id: "INS-007"
+    target: "AKO_registry_agent/registry_db/agents/"
+    condition: "status == standby AND business_cycle.expected_activation < today"
+    action: "alert_admin"
+    severity: "info"
+    message: "Agent {name} 预计激活时间已到期，请确认延期或激活"

@@ -1,0 +1,32 @@
+# 环境变量（含 API Key，禁止提交）
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Guardian 运行时队列数据（output/ 下的子目录保留 .gitkeep 占位）
+output/alert_queue/*
+!output/alert_queue/.gitkeep
+output/request_queue/*
+!output/request_queue/.gitkeep
+
+# 日志与指纹缓存
+logs/
+fingerprint_cache/
+*.log
