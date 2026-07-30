@@ -1,0 +1,6 @@
+# ============================================
+# Author: AKO_studio
+# Agent: AKO_cluster_guardian_agent
+# ============================================
+python>=3.9
+pyyaml>=6.0
