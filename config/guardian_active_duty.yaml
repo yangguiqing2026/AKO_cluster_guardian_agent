@@ -1,0 +1,99 @@
+# ============================================================
+# Author: AKO_studio
+# Agent: AKO_cluster_guardian_agent
+# 主动值守（Active Duty）配置 — v1.0.0
+# 依据: WO-HAI-20261005-001 v1.0.2（运维层自动化第一阶段）
+# 约束: P0-1 范围隔离 / P0-3 邮件通道复用 netwatch / P0-5 熔断限流
+# ============================================================
+meta:
+  author: "AKO_studio"
+  version: "1.0.0"
+  date: "2026-10-05"
+
+# ── 巡检调度（P1-2a：24 小时定时巡检） ─────────────────────
+patrol:
+  interval_hours: 24            # 值守巡检间隔（验收演练可经 CLI --patrol-interval-seconds 临时调小）
+  schedule_time: "05:30"        # daemon 模式每日触发时间（北京时间，避开 00:30~04:00 既有钩子窗口）
+  alert_silence_minutes: 180    # 同一告警静默窗口（防止告警风暴）
+  probe_timeout_seconds: 5      # 单探活项超时
+  dry_run: false                # true = 只演练不实发邮件（演练/单元测试用）
+
+# ── 探活协议（P1-2b：代理探活，存量 Agent 无需改造） ────────
+# 判定规则: process/port/http 任一 fail → DOWN；log/heartbeat fail → DEGRADED；
+#           全部 skipped → UNKNOWN；其余 → HEALTHY
+probes:
+  defaults:
+    checks:
+      - {type: process}                                  # 进程 cmdline 或工作目录含 Agent 名
+      - {type: log, max_age_hours: 24}                   # logs/ 目录最新文件 24h 内有更新（无 logs 目录则 skipped）
+  agents:                                                # 关键服务逐名增强（端口为强证据）
+    AKO_hub:
+      checks:
+        - {type: process, match: "AKO_hub"}
+        - {type: port, port: 8080}
+        - {type: port, port: 5000}
+    AKO_registry_agent:
+      checks:
+        - {type: process, match: "AKO_registry_agent"}
+        - {type: port, port: 5024}
+    AKO_identity_service:
+      checks:
+        - {type: port, port: 5025}
+    AKO_knowledge:
+      checks:
+        - {type: port, port: 8000}
+    AKO_law_agent:
+      checks:
+        - {type: process, match: "AKO_law_agent"}
+    AKO_guardian_agent:
+      checks:
+        - {type: process, match: "AKO_guardian_agent"}
+        - {type: port, port: 5033}
+    AKO_monitor_agent:
+      checks:
+        - {type: process, match: "AKO_monitor_agent"}
+    AKO_netwatch_agent:
+      checks:
+        - {type: process, match: "AKO_netwatch_agent"}
+    AKO_cluster_guardian_agent:
+      checks:
+        - {type: process, match: "AKO_cluster_guardian_agent"}
+  extra_agents:                                          # 非注册实体的附加探活目标（演练沙箱专用，不指向生产 Agent）
+    AKO_sandbox_probe_agent:
+      registry_status: "sandbox"
+      checks:
+        - {type: port, port: 59999}
+
+# ── 分级与放行（铁律2：仅 S 级可进入全自动候选池） ──────────
+tiers:
+  # 自动处置白名单：为空 = 全部 Agent 仅告警不自动处置（默认安全态）。
+  # 开启须满足：S 级 + 近30天零人工干预≥7天 + 规划师签署（见 whitepaper 放行流程）。
+  auto_action_whitelist: []
+
+# ── 自动重启与降级（P1-2d，受 P0-5 熔断约束） ───────────────
+remediation:
+  circuit_breaker:
+    max_restarts_per_24h: 3     # P0-5：同一 Agent 24h 内连续重启 ≥3 次 → 停止自动重启，转纯告警+记录
+    action_on_trip: "alert_only"
+  restart_targets:
+    # 逐 Agent 重启命令（数据源：AKO_hub/start_agents.ps1、ako_stack_start.ps1 的官方启动命令）。
+    # enabled 默认 false；开启须走白名单签署流程。以下为占位样例（未启用）。
+    AKO_hub:
+      enabled: false
+      command: "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\AKO\\AKO_hub\\start_agents.ps1"
+      workdir: "D:\\AKO\\AKO_hub"
+      timeout_seconds: 120
+
+# ── 告警通道（P0-3：复用 netwatch 发件模块与配置，禁止第二套 SMTP） ──
+notification:
+  subject_prefix: "AKO-Guardian 值守告警"
+  recipient: "yangguiqing1970@qq.com"                     # 工单指定收件人（走配置可覆盖）
+  netwatch_dir: "D:\\AKO\\AKO_netwatch_agent"             # 发件模块唯一来源（importlib 绝对路径载入 notifier.py）
+  netwatch_config_json: "AKO_netwatch_agent_config.json"  # netwatch 侧配置（缺失时回退本文件 notification 段）
+  # SMTP_PASS 由环境变量提供（与 netwatch 同源，禁止落盘/硬编码）
+
+# ── 审计留痕（P1-2e） ─────────────────────────────────────
+audit:
+  dir: "output/audit"           # 巡检/告警/重启/降级逐条 JSONL 落盘
+  state_dir: "output/state"     # 熔断台账等运行态
+  patrol_report_dir: "output/patrol"

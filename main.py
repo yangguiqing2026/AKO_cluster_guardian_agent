@@ -582,8 +582,13 @@ def _mark_run_today(hook_name: str, today_str: str):
 
 # ── 主循环 ───────────────────────────────────────────────────────────
 
-def daemon_loop(parent_name: str = "ako_hub"):
-    """守护进程主循环。"""
+def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
+                dry_run: bool = False, active_duty_config: str = ""):
+    """守护进程主循环。
+
+    扩展（WO-HAI-20261005-001）: 主动值守巡检 —— 24h 定时全舰探活 → 告警 → 处置 → 审计；
+    验收演练可经 patrol_interval_seconds 临时调为分钟级。
+    """
     print(f"[Guardian] 守护进程启动 (parent={parent_name}, pid={os.getpid()})")
     _ensure_ipc_dirs()
 
@@ -597,6 +602,21 @@ def daemon_loop(parent_name: str = "ako_hub"):
 
     output_dir = SOURCE_DIR / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── 主动值守巡检调度（WO-HAI-20261005-001：24h 定时，验收可分钟级覆盖） ──
+    from src.core.patrol import load_active_duty_config, run_patrol
+    active_cfg = load_active_duty_config(Path(active_duty_config) if active_duty_config else None)
+    patrol_cfg = active_cfg.get("patrol", {}) or {}
+    try:
+        p_hour, p_minute = (int(x) for x in str(patrol_cfg.get("schedule_time", "05:30")).split(":"))
+    except ValueError:
+        p_hour, p_minute = 5, 30
+    interval_override = max(0, int(patrol_interval_seconds))
+    last_patrol_at = time.monotonic()
+    if interval_override > 0:
+        print(f"[Guardian] 主动值守调度: 间隔覆盖 {interval_override}s")
+    else:
+        print(f"[Guardian] 主动值守调度: 每日 {p_hour:02d}:{p_minute:02d}")
 
     running = True
 
@@ -622,6 +642,29 @@ def daemon_loop(parent_name: str = "ako_hub"):
                     _mark_run_today(hook["name"], today_str)
                     print(f"[Guardian] {hook['name']} 完成: 预约单{summary.get('requests_generated', 0)}, "
                           f"告警{summary.get('alerts_generated', 0)}")
+
+            # 1b. 主动值守巡检（异常 → 告警 → 重启/降级 → 审计）
+            if interval_override > 0:
+                patrol_due = (time.monotonic() - last_patrol_at) >= interval_override
+            else:
+                patrol_due = (now.hour == p_hour and now.minute == p_minute
+                              and not _has_run_today("active_duty_patrol", today_str))
+            if patrol_due:
+                print(f"[Guardian] 主动值守巡检触发 at {timestamp}")
+                p_summary = run_patrol(SOURCE_DIR, active_cfg,
+                                       dry_run=True if dry_run else None)
+                last_patrol_at = time.monotonic()
+                if interval_override <= 0:
+                    _mark_run_today("active_duty_patrol", today_str)
+                print(f"[Guardian] 值守巡检完成: {p_summary.get('verdict_counts')} "
+                      f"告警{len(p_summary.get('alerts', []))} 通道={p_summary.get('mail_channel')}")
+                if hb is not None:
+                    hb.report_task(
+                        task_id=f"active_duty_{today_str}",
+                        status="completed",
+                        meta={"patrol_id": p_summary.get("patrol_id"),
+                              "verdict_counts": p_summary.get("verdict_counts")},
+                    )
 
             # 2. 检查 Hub 指令（IPC 管道）
             cmd = _read_command()
@@ -666,12 +709,18 @@ def daemon_loop(parent_name: str = "ako_hub"):
 
 def main():
     parser = argparse.ArgumentParser(description="AKO_cluster_guardian_agent 守护进程")
-    parser.add_argument("--mode", default="daemon", choices=["daemon", "once"],
-                        help="运行模式: daemon (守护进程) / once (单次巡检)")
+    parser.add_argument("--mode", default="daemon", choices=["daemon", "once", "patrol"],
+                        help="运行模式: daemon (守护进程) / once (单次巡检) / patrol (单次主动值守巡检)")
     parser.add_argument("--parent", default="ako_hub",
                         help="父进程名称")
     parser.add_argument("--action", default="inspect",
                         help="单次模式下的操作")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="主动值守演练模式：不实发邮件")
+    parser.add_argument("--patrol-interval-seconds", type=int, default=0,
+                        help="覆盖巡检间隔（秒）；0=按配置定时（验收演练可临时调小）")
+    parser.add_argument("--active-duty-config", default="",
+                        help="主动值守配置路径（默认 config/guardian_active_duty.yaml）")
     args = parser.parse_args()
 
     if args.mode == "once":
@@ -679,8 +728,16 @@ def main():
         output_dir.mkdir(parents=True, exist_ok=True)
         result = run_full_inspection(output_dir)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.mode == "patrol":
+        from src.core.patrol import load_active_duty_config, run_patrol
+        cfg = load_active_duty_config(Path(args.active_duty_config) if args.active_duty_config else None)
+        result = run_patrol(SOURCE_DIR, cfg, dry_run=True if args.dry_run else None)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        daemon_loop(parent_name=args.parent)
+        daemon_loop(parent_name=args.parent,
+                    patrol_interval_seconds=args.patrol_interval_seconds,
+                    dry_run=args.dry_run,
+                    active_duty_config=args.active_duty_config)
 
 
 if __name__ == "__main__":
