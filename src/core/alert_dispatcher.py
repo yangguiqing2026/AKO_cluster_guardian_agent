@@ -65,6 +65,8 @@ class NetwatchMailBridge:
             stub.setup_logger = _stub_get_logger  # type: ignore[attr-defined]
             sys.modules["logger"] = stub
             inserted_logger = True
+        prev_dont_write = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True  # 不向 netwatch 目录写 __pycache__（P0-1 只读复用）
         try:
             spec = importlib.util.spec_from_file_location("ako_netwatch_notifier", module_path)
             if spec is None or spec.loader is None:
@@ -74,6 +76,7 @@ class NetwatchMailBridge:
             spec.loader.exec_module(module)
             self._notifier_cls = module.Notifier
         finally:
+            sys.dont_write_bytecode = prev_dont_write
             if inserted_logger:
                 sys.modules.pop("logger", None)
             if inserted_path:
