@@ -30,3 +30,11 @@ output/request_queue/*
 logs/
 fingerprint_cache/
 *.log
+
+# 主动值守运行时（审计/熔断台账/巡检报告）
+output/audit/
+output/state/
+output/patrol/
+
+# git 仓库恢复时的残留空壳备份
+.git_stub_orphan_20260730/
