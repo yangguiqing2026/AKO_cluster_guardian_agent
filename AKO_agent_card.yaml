@@ -1,4 +1,4 @@
-level: A
+level: B
 name: AKO Cluster Guardian Agent（集群纪委）
 name_zh: 阿格集群守护Agent
 version: v1.1.0
@@ -7,7 +7,7 @@ category:
 - infrastructure
 - monitoring
 interface_type: cli
-status: production
+status: standby
 description: AKO Agent集群的纪委。站在Clinic外面做外部监督，专查'谁该体检了'和'Clinic有没有罢工'。纯行政零技术，不读代码不诊断，只输出REQ预约单和ALERT告警。
 capabilities:
 - id: cap_health_scan
