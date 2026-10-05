@@ -1,25 +1,199 @@
-agent_id: AKO_cluster_guardian_agent
-name: 集群守护 Agent
-version: 0.1.0
+level: A
+name: AKO Cluster Guardian Agent（集群纪委）
+name_zh: 阿格集群守护Agent
+version: v1.1.0
 author: AKO_studio
-created_date: '2026-07-30'
-status: dev
-description: 'TODO: 一句话描述功能（不超过50字）'
+category:
+- infrastructure
+- monitoring
+interface_type: cli
+status: production
+description: AKO Agent集群的纪委。站在Clinic外面做外部监督，专查'谁该体检了'和'Clinic有没有罢工'。纯行政零技术，不读代码不诊断，只输出REQ预约单和ALERT告警。
 capabilities:
-- 'TODO: 能力1'
-- 'TODO: 能力2'
+- id: cap_health_scan
+  name: 体检周期巡检
+  description: 扫描Registry，发现超期未体检Agent（>7天）→向Clinic发REQ预约单
+  input:
+  - name: registry_path
+    type: string
+    required: true
+  output:
+  - name: req_files
+    type: list
+    description: REQ-*.json预约单列表
+  priority: P0
+- id: cap_clinic_backlog
+  name: Clinic队列巡检
+  description: 发现诊断书积压（>5份）→告警'Clinic可能卡死'
+  input:
+  - name: diagnosis_queue
+    type: string
+    required: true
+  output:
+  - name: alert_files
+    type: list
+    description: ALERT-*.json告警列表
+  priority: P0
+- id: cap_block_quarantine
+  name: 阻断/隔离超期巡检
+  description: 发现blocked超24h或quarantine超72h→升级告警
+  input:
+  - name: registry_path
+    type: string
+    required: true
+  output:
+  - name: escalation_alerts
+    type: list
+    description: 升级告警列表
+  priority: P0
+- id: cap_random_audit
+  name: 诊断书挂牌抽查
+  description: 随机抽查5%DS文件名和元数据（大小/修改时间），违规告警'病理科异常'。v1.1修正：只查文件名和元数据，不读内容
+  input:
+  - name: diagnosis_queue
+    type: string
+    required: true
+  output:
+  - name: audit_alerts
+    type: list
+    description: 抽查告警列表
+  priority: P1
+- id: cap_git_cleanup
+  name: Git修复分支残留检查
+  description: 读取AKO_hub缓存，fix分支残留超7天未合并→告警
+  input:
+  - name: git_cache
+    type: string
+    required: true
+  output:
+  - name: cleanup_alerts
+    type: list
+    description: 清理告警列表
+  priority: P1
+- id: cap_standby_check
+  name: 待命Agent激活到期检查
+  description: expected_activation已过期且无更新→推管理员确认
+  input:
+  - name: registry_path
+    type: string
+    required: true
+  output:
+  - name: standby_alerts
+    type: list
+    description: 待命告警列表
+  priority: P1
+architecture:
+  language: Python
+  framework: Python CLI
+  entry_point: main.py
+  config_files:
+  - config/guardian_inspection_rules.yaml
+  - config/guardian_output_schema.json
+  dependencies:
+  - requirements.txt
+runtime:
+  endpoint: http://localhost:5000/heartbeat
+  heartbeat_interval: 30
+  last_heartbeat: ''
+  status: ''
+  pid: 0
+  start_time: ''
+org:
+  department: 技术中心
+  product_line: AKO_governance_system
+  reports_to: AKO_hub
+  team: 集群治理组
 dependencies:
-- python>=3.9
+- agent_id: AKO_hub
+  type: reports_to
+  required: true
+  description: 任务分发上级
+- agent_id: AKO_registry_agent
+  type: read
+  required: true
+  description: 只读registry_db/agents/
+- agent_id: AKO_clinic_agent
+  type: notify
+  required: false
+  description: 向Clinic发REQ，不读诊断书
+- agent_id: AKO_netwatch_agent
+  type: calls
+  required: false
+  description: 复用邮件告警通道
+metadata:
+  created: '2026-07-25'
+  updated: '2026-07-31'
+  tags:
+  - 技术/AI-Agent
+  - 治理/集群
+  - 治理/审计
+  documents:
+    whitepaper:
+      filename: AKO_cluster_guardian_agent_Whitepaper_v1.1.md
+      path: ./AKO_cluster_guardian_agent_Whitepaper_v1.1.md
+      version: v1.1.0
+      status: production
+      last_verified: ''
+health:
+  enabled: true
+  probe_interval: 60
+  business_probes:
+  - name: 核心功能自检
+    enabled: true
+    timeout: 30
+  - name: 输入输出通道
+    enabled: true
+    timeout: 10
+  - name: 依赖服务可用
+    enabled: true
+    timeout: 5
+  system_probes:
+  - name: CPU使用率
+    enabled: true
+    threshold: 80
+  - name: 内存使用率
+    enabled: true
+    threshold: 80
+  - name: 磁盘空间
+    enabled: true
+    threshold: 80
+  - name: 网络连通
+    enabled: true
+    timeout: 5
+tags:
+- cluster
+- guardian
+- monitoring
+- governance
+- audit
 interfaces:
-  input: 'TODO: 输入方式'
-  output: 'TODO: 输出方式'
+  input: CLI参数 / 配置文件
+  output: REQ-*.json / ALERT-*.json / Obsidian Tasks
 health_probe:
   endpoint: /health
   expected_response: ok
 registry:
   registry_agent: AKO_registry_agent
-  registered: false
-tags:
-- infrastructure
-- monitoring
-- security
+  registered: true
+compliance:
+  law_version: law_v1.0
+  self_assessment:
+    P1_metadata: 20
+    P2_core_function: 24
+    P3_interface: 20
+    P4_robustness: 12
+  veto_check:
+    V1_no_hardcoded_secrets: true
+    V2_no_gui_residuals: true
+    V3_card_not_placeholder: true
+    V4_no_circular_deps: true
+    V5_arch_compliance: true
+instance_id: AKO_python_v3_12_inst_0008
+legal_entity: 91520198MAC8N3YB6U
+lineage:
+- family: python
+  version: v3_12
+  base_model: python_runtime
+former_names: []
+lifecycle_state: staging
+agent_id: AKO_cluster_guardian_agent
