@@ -9,6 +9,7 @@ Guardian 不独立启动 HTTP 端口，与 ako_hub 通过其心跳服务通信
 """
 import os
 import json
+import sys
 import time
 import signal
 import argparse
@@ -582,13 +583,18 @@ def _mark_run_today(hook_name: str, today_str: str):
 
 # ── 主循环 ───────────────────────────────────────────────────────────
 
-def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
-                dry_run: bool = False, active_duty_config: str = ""):
-    """守护进程主循环。
+def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
+                dry_run: bool = False, active_duty_config: str = "",
+                lock: Optional[Any] = None) -> int:
+    """守护进程主循环（获锁后的值守主体）。
+
+    单实例锁由 `daemon_loop` 在同一进程内先获取（§5 判定链），本函数只负责值守；
+    退出双清（§6.10）由 `daemon_loop` 的 try/finally + 锁自身 atexit/信号三重保证。
 
     扩展（WO-HAI-20261005-001）: 主动值守巡检 —— 24h 定时全舰探活 → 告警 → 处置 → 审计；
     验收演练可经 patrol_interval_seconds 临时调为分钟级。
     """
+    from src.core.instance_lock import EXIT_LOCK_FAILURE, EXIT_OK
     print(f"[Guardian] 守护进程启动 (parent={parent_name}, pid={os.getpid()})")
     _ensure_ipc_dirs()
 
@@ -627,8 +633,20 @@ def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
         running = False
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    # WO-006 §6.10：单实例锁退出保险（atexit + 信号链式：先跑上述停机开关，再执行双清）
+    if lock is not None:
+        lock.install_exit_cleanup()
 
+    exit_code = EXIT_OK
     while running:
+        if lock is not None:
+            if lock.evicted:      # §3 单实例强保证兜底：锁被他人接管 → 让位停机（exit 2）
+                print(f"[Guardian] CRITICAL: 单实例锁已被他人接管 → 停止值守并退出"
+                      f"（exit {EXIT_LOCK_FAILURE}）")
+                exit_code = EXIT_LOCK_FAILURE
+                running = False
+                break
+            lock.ensure_heartbeat_alive()   # §8 主进程探活心跳线程：死亡即自重启并记事件
         try:
             now = datetime.now()
             today_str = now.strftime("%Y%m%d")
@@ -695,6 +713,9 @@ def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     if hb is not None:
         hb.stop()
 
+    if lock is not None:
+        lock.set_exit_reason("evicted" if lock.evicted else "shutdown")
+
     # 退出前写入本地状态快照（兜底诊断信息，非 Hub 心跳通道）
     _write_status_shm({
         "agent_id": "AKO_cluster_guardian_agent",
@@ -703,6 +724,83 @@ def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
         "timestamp": datetime.now().isoformat(),
     })
     print("[Guardian] 守护进程已退出")
+    return exit_code
+
+
+# ── 单实例锁接线（WO-006 / 白皮书 v1.0.0：§7 配置、§6.7 退出码、§8 降级上报）────
+
+
+def _lock_config_path() -> Path:
+    """instance_lock 配置载体：config/AKO_cluster_guardian_agent_config.yaml（§7）。"""
+    return SOURCE_DIR / "config" / "AKO_cluster_guardian_agent_config.yaml"
+
+
+def _escalate_registry_outage(payload: Dict[str, Any], *, dry_run: bool = False) -> None:
+    """§8 registry 连续 24h 不可写 → 按既有告警通道（复用 netwatch 发件模块）上报。"""
+    subject = "[AKO-Guardian] 单实例锁 registry 降级超 24h 未恢复"
+    body = (
+        "【AKO-Guardian 单实例锁告警】\n"
+        f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (本地)\n"
+        "异常类型: registry 数据面连续不可写（锁事件改落 fallback 文件）\n"
+        f"降级时长: {payload.get('outage_s')}s（第 {payload.get('escalation')} 次上报）\n"
+        f"registry 目录: {payload.get('registry_dir')}\n"
+        f"fallback 文件: {payload.get('fallback')}\n"
+        "guardian处置动作: 锁仍由本实例持有，未退出；恢复后自动补写事件\n"
+        "\n—— 本邮件由 AKO_cluster_guardian_agent 单实例锁自动发出（复用 netwatch 发件通道）"
+    )
+    try:
+        from src.core.alert_dispatcher import NetwatchMailBridge, build_notifier_config
+        from src.core.patrol import load_active_duty_config
+        cfg = load_active_duty_config()
+        notif = cfg.get("notification", {}) or {}
+        netwatch_dir = Path(str(notif.get("netwatch_dir", "")))
+        notifier_cls = NetwatchMailBridge(netwatch_dir).load()
+        notifier = notifier_cls(build_notifier_config(
+            cfg, netwatch_dir / str(notif.get("netwatch_config_json",
+                                              "AKO_netwatch_agent_config.json"))))
+        if dry_run:
+            print("[Guardian] 演练模式：registry 降级上报未实发")
+            return
+        if not getattr(notifier, "email", "") or not getattr(notifier, "smtp_password", ""):
+            print("[Guardian] WARNING: 告警通道未配置（收件人/SMTP_PASS 缺失），降级仅留痕")
+            return
+        ok = bool(notifier.send_email(subject, body))
+        print(f"[Guardian] registry 降级上报: {'已发送' if ok else '发送失败'}")
+    except Exception as e:   # 通道不可用不得影响值守（§8）
+        print(f"[Guardian] WARNING: registry 降级上报通道不可用: {type(e).__name__}: {e}")
+
+
+def _run_daemon_with_lock(parent_name: str, patrol_interval_seconds: int, dry_run: bool,
+                          active_duty_config: str, force_takeover: bool, yes: bool) -> int:
+    """§5 启动判定链：读 config → 原子创建锁 → （获锁）值守 / 未获锁按 §6.7 退出码退出。"""
+    from src.core.instance_lock import EXIT_OK, InstanceLock, load_lock_config
+    lock_cfg = load_lock_config(_lock_config_path(), repo_dir=SOURCE_DIR)
+    lock = InstanceLock(lock_cfg, SOURCE_DIR,
+                        escalate=lambda p: _escalate_registry_outage(p, dry_run=dry_run))
+    lock.log_startup()                       # §7：启动日志必须打出所用实际值
+    result = lock.acquire(force_takeover=force_takeover, yes=yes)
+    if not result.ok:
+        print(f"[Guardian] ERROR: 单实例锁未获得（exit={result.exit_code} reason={result.reason}）: "
+              f"{result.message}", file=sys.stderr, flush=True)
+        return result.exit_code
+    lock.start_heartbeat()                   # §6.5：60s 心跳 renew
+    try:
+        return _daemon_run(parent_name=parent_name,
+                           patrol_interval_seconds=patrol_interval_seconds,
+                           dry_run=dry_run, active_duty_config=active_duty_config,
+                           lock=lock)
+    finally:
+        # §6.10 双清（异常/正常/信号统一出口；atexit 为第三重保险）
+        lock.release(reason=lock.exit_reason or "normal")
+    return EXIT_OK
+
+
+def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
+                dry_run: bool = False, active_duty_config: str = "",
+                force_takeover: bool = False, yes: bool = False) -> int:
+    """daemon 入口（WO-006 §5）：先取单实例锁；未获锁按 §6.7 退出码返回（2/3/4）。"""
+    return _run_daemon_with_lock(parent_name, patrol_interval_seconds, dry_run,
+                                 active_duty_config, force_takeover, yes)
 
 
 # ── 入口 ─────────────────────────────────────────────────────────────
@@ -721,7 +819,20 @@ def main():
                         help="覆盖巡检间隔（秒）；0=按配置定时（验收演练可临时调小）")
     parser.add_argument("--active-duty-config", default="",
                         help="主动值守配置路径（默认 config/guardian_active_duty.yaml）")
+    parser.add_argument("--force-takeover", action="store_true",
+                        help="单实例锁强接（§6.8）：单独使用只打印 incumbent dump 并 exit 4，须配 --yes")
+    parser.add_argument("--yes", action="store_true",
+                        help="配合 --force-takeover：显式确认执行强接（§6.8）")
+    parser.add_argument("--check-lock", action="store_true",
+                        help="单实例锁只读诊断（§6.7）：空闲/本进程持有 exit 0，被他人持有 exit 3")
+    parser.add_argument("--json", action="store_true",
+                        help="配合 --check-lock：以 JSON 输出预检结果")
     args = parser.parse_args()
+
+    if args.check_lock:
+        from src.core.instance_lock import check_lock, load_lock_config
+        cfg = load_lock_config(_lock_config_path(), repo_dir=SOURCE_DIR)
+        sys.exit(check_lock(config=cfg, repo_dir=SOURCE_DIR, as_json=args.json))
 
     if args.mode == "once":
         output_dir = SOURCE_DIR / "output"
@@ -734,10 +845,12 @@ def main():
         result = run_patrol(SOURCE_DIR, cfg, dry_run=True if args.dry_run else None)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        daemon_loop(parent_name=args.parent,
-                    patrol_interval_seconds=args.patrol_interval_seconds,
-                    dry_run=args.dry_run,
-                    active_duty_config=args.active_duty_config)
+        sys.exit(daemon_loop(parent_name=args.parent,
+                             patrol_interval_seconds=args.patrol_interval_seconds,
+                             dry_run=args.dry_run,
+                             active_duty_config=args.active_duty_config,
+                             force_takeover=args.force_takeover,
+                             yes=args.yes))
 
 
 if __name__ == "__main__":

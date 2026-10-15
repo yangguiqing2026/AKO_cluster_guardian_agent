@@ -9,6 +9,23 @@ agent:
   name: "Ako Cluster Guardian Agent"
   log_level: "INFO"
 
+# ============================================
+# 单实例锁（WO-006）
+# 依据: AKO_guardian_single_instance_lock_whitepaper_v1.0.0 §7 配置契约
+# 说明: 缺失/非法一律按代码默认值运行（不阻断启动），启动日志必打实际值
+# ============================================
+instance_lock:
+  enabled: true
+  # auto：Windows=<repo>/output/state/guardian.lock（沿用现网位置，零迁移）
+  #       POSIX=/run/ako/guardian.lock（无写权限自动降级 ~/.ako/guardian.lock）
+  lock_path: auto
+  heartbeat_interval_s: 60     # §6.5 心跳周期
+  ttl_s: 900                   # §6.5 TTL 15min
+  force_takeover_requires_yes: true   # §6.8 强接须 --force-takeover --yes
+  # 以下两键为实勘补充（§6.3 载体定位 / §8 降级回写周期），语义与白皮书一致
+  registry_dir: auto           # auto=<repo>/../AKO_registry_agent/registry_db
+  fallback_retry_s: 60         # §8 registry 不可写时改落 fallback 的重试周期
+
 # TODO: Add agent-specific configuration below
 # example:
 #   param1: "value1"
