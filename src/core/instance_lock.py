@@ -2,12 +2,15 @@
 AKO_cluster_guardian_agent — 单实例锁（WO-006）
 
 依据: AKO_guardian_single_instance_lock_whitepaper_v1.0.0.md（WO-006 唯一开发依据）
-  §5    仲裁手段唯一：原子排他创建 O_CREAT|O_EXCL（不引入 flock/msvcrt 第二套文件锁）；
+  §5    仲裁手段唯一：原子排他创建（实现取 os.link 的 EEXIST 语义，等效原子排他，
+        不引入 flock/msvcrt 第二套文件锁；不支持硬链接的 FS 降级 O_CREAT|O_EXCL + 整包写入）；
         同进程多线程并发进入启动序列由进程内 threading.Lock 串行化
   §6.1  锁路径映射：Windows=<repo>\\output\\state\\guardian.lock / POSIX=/run/ako/guardian.lock /
         POSIX 无写权限自动降级 ~/.ako/guardian.lock（启动日志注明）
   §6.2  锁文件 JSON 契约 pid/start_time/version/host/mono_ts/wall_ts；
-        写入方式：先写 <lock>.tmp.<pid> 再原子重命名（禁止直接写目标文件）
+        写入方式：先写 <lock>.tmp.<pid> 再**原子发布**（禁止直接写目标文件、禁止读到半截 JSON）
+        实现说明：发布用 os.link（原子且内容整包可见）；白皮书写"原子重命名"，
+        因 rename 会"复活"被并发接管者删除的路径 → 双持有，故改链接发布（差异已上报 WO-006 回执 D1）
   §6.3  registry 实例记录 registry_db/instances/AKO_cluster_guardian.json（guardian 直写，不走桥）
   §6.4  事件流 registry_db/events/guardian_lock.jsonl（四类事件，append-only）
   §6.5  心跳周期 60s / TTL 900s；新鲜度判定全走单调时钟（wall 字段仅展示）
