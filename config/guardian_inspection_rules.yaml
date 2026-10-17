@@ -68,3 +68,12 @@ inspection_rules:
     action: "alert_admin"
     severity: "info"
     message: "Agent {name} 预计激活时间已到期，请确认延期或激活"
+
+  - name: "Agent 日志配额检查"
+    id: "INS-008"
+    target: "<agents_root>/<agent>/logs/"
+    condition: "dir_size >= 80% of quota(500MB)"
+    action: "alert_admin; >=100% 追加 degrade_log_level"
+    severity: "warning"
+    note: ">=100% 时 severity 升 critical 并执行降级至 ERROR 级"
+    message: "Agent {name} 日志目录占用 {size}（{pct}%），已{告警|降级至 ERROR 级}"

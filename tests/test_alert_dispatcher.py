@@ -167,6 +167,26 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(r["mode"], "channel_unavailable")
         self.assertFalse(r["sent"])
 
+    # ── INS-008 配额告警（同一通道 / 同一静默窗口） ──
+    def test_dispatch_quota_critical_sends_error_notice(self):
+        d = self._dispatcher_with_fake(password="secret")
+        r = d.dispatch_quota("AKO_x_agent", "critical",
+                             "Agent AKO_x_agent 日志目录占用 600.0MB（120.0%），已降级至 ERROR 级",
+                             "p1", dry_run=False)
+        self.assertTrue(r["sent"])
+        self.assertEqual(len(d.notifier.sent), 1)
+        subject, body = d.notifier.sent[0]
+        self.assertIn("日志配额超限", subject)
+        self.assertIn("ERROR", body)
+        self.assertEqual(r["level"], "critical")
+
+    def test_dispatch_quota_respects_silence(self):
+        d = self._dispatcher_with_fake(password="secret")
+        r1 = d.dispatch_quota("AKO_x_agent", "warn", "msg", "p1", dry_run=True)
+        r2 = d.dispatch_quota("AKO_x_agent", "warn", "msg", "p2", dry_run=True)
+        self.assertEqual(r1["mode"], "dry_run")
+        self.assertEqual(r2["mode"], "suppressed")
+
 
 if __name__ == "__main__":
     unittest.main()

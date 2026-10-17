@@ -26,6 +26,7 @@ from .alert_dispatcher import AlertDispatcher
 from .audit_log import AuditLog
 from .health_probe import (VERDICT_DEGRADED, VERDICT_DOWN, VERDICT_HEALTHY, VERDICT_UNKNOWN,
                            default_checkers, load_roster, now_beijing, probe_fleet)
+from .quota_probe import run_quota_probe
 from .restart_policy import ACTION_NONE, RestartPolicy
 
 SOURCE_DIR = Path(__file__).resolve().parent.parent.parent  # guardian 仓库根
@@ -45,7 +46,8 @@ def run_patrol(repo_dir: Optional[Path] = None,
                dry_run: Optional[bool] = None,
                checkers: Optional[Dict[str, Callable]] = None,
                clock: Callable[[], datetime] = now_beijing,
-               netwatch_dir: Optional[Path] = None) -> Dict[str, Any]:
+               netwatch_dir: Optional[Path] = None,
+               quota_bytes: Optional[int] = None) -> Dict[str, Any]:
     """执行一次全舰值守巡检。
 
     参数:
@@ -56,6 +58,7 @@ def run_patrol(repo_dir: Optional[Path] = None,
       checkers  — 探活执行器替身（单元测试注入）
       clock     — 时钟注入（单元测试）
       netwatch_dir — 发件模块来源目录（单元测试可指向空目录验证降级）
+      quota_bytes  — INS-008 配额基线覆盖（单元测试）；默认 500MB
 
     返回巡检摘要（同时落盘 output/patrol/guardian_patrol_<id>.json）。
     """
@@ -116,6 +119,19 @@ def run_patrol(repo_dir: Optional[Path] = None,
                      detail={"subject": alert.get("subject", ""), "error": alert.get("error", ""),
                              "action": decision["action"]})
 
+    # 4b) INS-008 日志配额探针（与 24h 巡检同一心跳；不改变健康判定与 26h 判死）
+    try:
+        quota_summary = run_quota_probe(
+            repo, ako, cfg,
+            audit=audit, dispatcher=dispatcher, state_dir=state_dir,
+            clock=clock, quota_bytes=quota_bytes, dry_run=dry, patrol_id=patrol_id,
+        )
+    except Exception as e:      # 探针故障不得阻断巡检主流程，但必须留痕
+        quota_summary = {"probe": "INS-008", "error": f"{type(e).__name__}: {e}",
+                         "agents": [], "alerts": []}
+        audit.record("log_quota_probe_error", obj="fleet", result="failed",
+                     detail={"error": quota_summary["error"], "patrol_id": patrol_id})
+
     # 5) 巡检报告落盘
     duration_ms = int((time.monotonic() - t0) * 1000)
     counts: Dict[str, int] = {}
@@ -132,6 +148,7 @@ def run_patrol(repo_dir: Optional[Path] = None,
         "healths": [h.to_dict() for h in healths],
         "mail_channel": "netwatch" if dispatcher.notifier is not None else "unavailable",
         "mail_channel_error": dispatcher.load_error,
+        "quota": quota_summary,
         "duration_ms": duration_ms,
     }
     report_dir.mkdir(parents=True, exist_ok=True)

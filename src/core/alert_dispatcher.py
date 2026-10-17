@@ -164,6 +164,34 @@ class AlertDispatcher:
         out: Dict[str, Any] = {"agent_id": health.agent_id, "verdict": health.verdict,
                                "action": decision.get("action"), "event_key": event_key,
                                "subject": subject, "sent": False, "mode": "", "error": ""}
+        return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
+
+    def dispatch_quota(self, agent_id: str, level: str, message: str, patrol_id: str,
+                       dry_run: bool = False) -> Dict[str, Any]:
+        """派发 INS-008 日志配额告警（warn/critical），复用同一 netwatch 通道与静默窗口。"""
+        level = str(level).lower()
+        event_key = f"guardian:log_quota:{agent_id}:{level}"
+        kind = "超限" if level == "critical" else "预警"
+        subject = f"{self.subject_prefix} - {agent_id} 日志配额{kind}"
+        action_text = ("已将该 Agent 日志级别强制置 ERROR（覆盖态）"
+                       if level == "critical" else "仅告警，不降级")
+        body = (
+            f"【AKO-Guardian 日志配额告警】\n"
+            f"时间: {self._clock().strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)\n"
+            f"Agent: {agent_id}\n"
+            f"异常类型: {message}\n"
+            f"guardian处置动作: {action_text}\n"
+            f"巡查批次: {patrol_id or '—'}\n"
+            f"\n—— 本邮件由 AKO_cluster_guardian_agent 日志配额探针（INS-008）自动发出"
+        )
+        out: Dict[str, Any] = {"agent_id": agent_id, "level": level,
+                               "event_key": event_key, "subject": subject,
+                               "sent": False, "mode": "", "error": ""}
+        return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
+
+    def _dispatch_message(self, event_key: str, subject: str, body: str,
+                          out: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+        """公共发送链：通道可用性 → 静默窗口 → 演练 → 配置预检 → 实发。"""
         if self.notifier is None:
             out["mode"] = "channel_unavailable"
             out["error"] = self.load_error or "netwatch 通道不可用"

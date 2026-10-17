@@ -25,6 +25,40 @@ if (-not (Test-Path $Python)) { Write-Error "[start_guardian] Python 解释器�
 
 $env:PYTHONIOENCODING = "utf-8"      # 中文日志/告警统一 UTF-8，避免重定向乱码
 
+# ============================================================
+# 环境大小写去重归一（WO-OPS-20261017-005 §六）
+# 根因: PS 5.1 的 Start-Process 构造子进程环境字典时按大小写敏感处理；
+#       进程环境若同时存在 HTTPS_PROXY 与 https_proxy，会抛
+#       "已添加项。字典中的关键字:"HTTPS_PROXY"所添加的关键字:"https_proxy""
+#       导致脚本整体起不来（2026-10-17 11:14 首次点火实测）。
+# 处理: 同名键仅保留大写键（值取大写键自身值），移除小写副本；幂等。
+# 约束: 不改变传给 python 的参数、工作目录、日志重定向、隐藏窗口等既有行为。
+# ============================================================
+function Remove-CaseDuplicateEnvironmentVariables {
+    $vars = [System.Environment]::GetEnvironmentVariables()
+    $groups = @{}
+    foreach ($key in @($vars.Keys)) {
+        $name = [string]$key
+        if ($name.StartsWith('=')) { continue }   # 跳过 =C: 驱动器当前目录伪变量
+        $upper = $name.ToUpperInvariant()
+        if (-not $groups.ContainsKey($upper)) {
+            $groups[$upper] = New-Object System.Collections.ArrayList
+        }
+        [void]$groups[$upper].Add($name)
+    }
+    foreach ($upper in @($groups.Keys)) {
+        $names = @($groups[$upper])
+        if ($names.Count -le 1) { continue }
+        $preferred = @($names | Where-Object { $_ -ceq $_.ToUpperInvariant() })[0]
+        if (-not $preferred) { $preferred = @($names | Sort-Object -CaseSensitive)[0] }
+        $preferredValue = [string]$vars[$preferred]
+        foreach ($name in $names) {
+            [System.Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        }
+        [System.Environment]::SetEnvironmentVariable($preferred, $preferredValue, 'Process')
+    }
+}
+
 if ($CheckLock) {
     & $Python $Main --check-lock
     exit $LASTEXITCODE
@@ -45,6 +79,7 @@ $LogDir = Join-Path $Repo "logs"
 if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
 $OutLog = Join-Path $LogDir "guardian_daemon_out.log"
 $ErrLog = Join-Path $LogDir "guardian_daemon_err.log"
+Remove-CaseDuplicateEnvironmentVariables
 Start-Process -FilePath $Python -ArgumentList $cmdArgs -WorkingDirectory $Repo `
     -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -NoNewWindow
 Write-Host "[start_guardian] launched: $Python $($cmdArgs -join ' ')"
