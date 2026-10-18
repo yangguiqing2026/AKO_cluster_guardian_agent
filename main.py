@@ -620,6 +620,9 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     last_idle_log = time.monotonic()
     WO_SCAN_INTERVAL_S = 60
     IDLE_HEARTBEAT_LOG_S = 600
+    # 测试/演练隔离开关：集成测试会用真实仓库跑 daemon，避免它写入生产 output。
+    WO_INTAKE_ENABLED = os.getenv("AKO_GUARDIAN_DISABLE_WO_INTAKE", "").strip().lower() \
+        not in ("1", "true", "yes")
 
     # ── 主动值守巡检调度（WO-HAI-20261005-001：24h 定时，验收可分钟级覆盖） ──
     from src.core.patrol import load_active_duty_config, run_patrol
@@ -712,7 +715,7 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
 
             # 2b. 工单收件扫描（60s 一次，sha256 幂等；只收件、不认领不执行）
             now_mono = time.monotonic()
-            if now_mono - last_wo_scan >= WO_SCAN_INTERVAL_S:
+            if WO_INTAKE_ENABLED and now_mono - last_wo_scan >= WO_SCAN_INTERVAL_S:
                 last_wo_scan = now_mono
                 try:
                     for wo in scan_workorder_inbox(SOURCE_DIR):

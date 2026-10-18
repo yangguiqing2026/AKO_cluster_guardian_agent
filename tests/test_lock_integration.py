@@ -74,7 +74,9 @@ class TestLockIntegration(unittest.TestCase):
     def env(self):
         return {**os.environ, "PYTHONIOENCODING": "utf-8",
                 "AKO_GUARDIAN_LOCK_PATH": str(self.lock_path),
-                "AKO_GUARDIAN_REGISTRY_DIR": str(self.registry_dir)}
+                "AKO_GUARDIAN_REGISTRY_DIR": str(self.registry_dir),
+                # 本测试用真实仓库跑 daemon，禁用工单收件扫描，避免写生产 output
+                "AKO_GUARDIAN_DISABLE_WO_INTAKE": "1"}
 
     def spawn_probe(self, *, ttl=900, hold=0.0, force=False, yes=False):
         cmd = [sys.executable, str(PROBE), "--lock", str(self.lock_path),
