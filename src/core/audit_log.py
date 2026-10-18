@@ -23,6 +23,8 @@ AUDIT_ACTIONS = (
     # INS-008 日志配额探针（WO-OPS-20261017-005）
     "log_quota_alert", "log_quota_alert_suppressed", "log_quota_degrade",
     "log_quota_recover", "log_quota_manual_override", "log_quota_probe_error",
+    # 工单收件通道（WO-OPS-20261018-016）
+    "workorder_received",
 )
 
 
