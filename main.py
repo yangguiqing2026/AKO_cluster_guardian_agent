@@ -596,6 +596,10 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     """
     from src.core.instance_lock import EXIT_LOCK_FAILURE, EXIT_OK
     print(f"[Guardian] 守护进程启动 (parent={parent_name}, pid={os.getpid()})")
+    # WO-OPS-20261018-016：启动即写一条含时刻/pid 的恢复记录，供停摆复盘与
+    # 回执复算；由守护进程自身 stdout 落盘，避免人工补登与 stdout 文件位置竞态。
+    print(f"[Guardian] 恢复记录: start_at={datetime.now().isoformat()} pid={os.getpid()} "
+          f"note=WO-OPS-20261018-016 guardian recovery")
     _ensure_ipc_dirs()
 
     # 启动 Hub 官方心跳客户端（HTTP 心跳）
