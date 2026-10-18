@@ -167,6 +167,48 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(r["mode"], "channel_unavailable")
         self.assertFalse(r["sent"])
 
+    # ── 批次汇总投递（WO-OPS-20261018-016：SMTP 限流修复） ──
+    def test_digest_batches_multiple_alerts_into_one_email(self):
+        d = self._dispatcher_with_fake(password="secret")
+        items = [(make_health("AKO_a_agent"), make_decision()),
+                 (make_health("AKO_b_agent"), make_decision())]
+        outs = d.dispatch_digest(items, "p_digest", dry_run=False)
+        self.assertEqual(len(outs), 2)
+        self.assertTrue(all(o["sent"] for o in outs))
+        self.assertEqual(len(d.notifier.sent), 1)
+        subject, body = d.notifier.sent[0]
+        self.assertIn("汇总", subject)
+        self.assertIn("2 条", subject)
+        self.assertIn("AKO_a_agent", body)
+        self.assertIn("AKO_b_agent", body)
+
+    def test_digest_dry_run_does_not_send(self):
+        d = self._dispatcher_with_fake(password="secret")
+        items = [(make_health("AKO_a_agent"), make_decision()),
+                 (make_health("AKO_b_agent"), make_decision())]
+        outs = d.dispatch_digest(items, "p_digest", dry_run=True)
+        self.assertEqual(len(outs), 2)
+        self.assertTrue(all(o["mode"] == "dry_run" for o in outs))
+        self.assertEqual(len(d.notifier.sent), 0)
+
+    def test_digest_failure_marks_all_unsent(self):
+        d = self._dispatcher_with_fake(password="secret")
+        d.notifier.send_email = lambda subject, body, html=False: False
+        items = [(make_health("AKO_a_agent"), make_decision()),
+                 (make_health("AKO_b_agent"), make_decision())]
+        outs = d.dispatch_digest(items, "p_digest", dry_run=False)
+        self.assertTrue(all(not o["sent"] for o in outs))
+        self.assertTrue(all(o["mode"] == "live" for o in outs))
+        self.assertTrue(all("send_email 返回失败" in o["error"] for o in outs))
+
+    def test_digest_channel_unavailable_marks_each(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        d = ad.AlertDispatcher(make_config(tmp), netwatch_dir=tmp, clock=lambda: T)
+        outs = d.dispatch_digest([(make_health(), make_decision())], "p1", dry_run=False)
+        self.assertEqual(outs[0]["mode"], "channel_unavailable")
+        self.assertFalse(outs[0]["sent"])
+
     # ── INS-008 配额告警（同一通道 / 同一静默窗口） ──
     def test_dispatch_quota_critical_sends_error_notice(self):
         d = self._dispatcher_with_fake(password="secret")

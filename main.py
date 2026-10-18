@@ -609,6 +609,18 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     output_dir = SOURCE_DIR / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # ── 工单收件通道 + 空闲心跳日志（WO-OPS-20261018-016）──────────────
+    # 台账 §十三⑥：guardian 无工单收件代码路径，_dispatch_*.md 仅留痕不读取。
+    # 这里补最小收件通道（只收件、不认领不执行），并以 10 分钟一行的低噪音
+    # 空闲心跳日志消除"日志停更＝停摆"的误读。
+    from src.core.audit_log import AuditLog
+    from src.core.workorder_intake import scan_workorder_inbox
+    intake_audit = AuditLog(output_dir / "audit")
+    last_wo_scan = 0.0
+    last_idle_log = time.monotonic()
+    WO_SCAN_INTERVAL_S = 60
+    IDLE_HEARTBEAT_LOG_S = 600
+
     # ── 主动值守巡检调度（WO-HAI-20261005-001：24h 定时，验收可分钟级覆盖） ──
     from src.core.patrol import load_active_duty_config, run_patrol
     active_cfg = load_active_duty_config(Path(active_duty_config) if active_duty_config else None)
@@ -697,6 +709,27 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
                     print("[Guardian] 收到 Hub 指令: shutdown")
                     running = False
                     break
+
+            # 2b. 工单收件扫描（60s 一次，sha256 幂等；只收件、不认领不执行）
+            now_mono = time.monotonic()
+            if now_mono - last_wo_scan >= WO_SCAN_INTERVAL_S:
+                last_wo_scan = now_mono
+                try:
+                    for wo in scan_workorder_inbox(SOURCE_DIR):
+                        print(f"[Guardian] 收到工单: {wo['wo_no'] or 'UNPARSED'} "
+                              f"path={wo['path']} sha256={wo['sha256']}")
+                        intake_audit.record("workorder_received",
+                                            obj=wo["wo_no"] or "UNPARSED",
+                                            result="updated" if wo["changed"] else "received",
+                                            detail={"path": wo["path"], "sha256": wo["sha256"]})
+                except Exception as e:
+                    print(f"[Guardian] 工单收件扫描异常: {type(e).__name__}: {e}")
+
+            # 2c. 空闲心跳日志（10 分钟一行；消除"日志停更＝停摆"的误读）
+            if now_mono - last_idle_log >= IDLE_HEARTBEAT_LOG_S:
+                last_idle_log = now_mono
+                print(f"[Guardian] 值守心跳: alive pid={os.getpid()} "
+                      f"at {datetime.now().isoformat()}")
 
             # 3. 睡眠 (1 秒轮询粒度，达到 cron 级别精度)
             time.sleep(1)

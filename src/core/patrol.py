@@ -18,7 +18,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -93,6 +93,7 @@ def run_patrol(repo_dir: Optional[Path] = None,
 
     # 4) 决策 + 处置 + 派发
     policy = RestartPolicy(cfg, state_dir, clock=clock)
+    pending_alerts: List[Tuple[AgentHealth, Dict[str, Any]]] = []
     alerts: List[Dict[str, Any]] = []
     actions: List[Dict[str, Any]] = []
     for h in healths:
@@ -111,13 +112,22 @@ def run_patrol(repo_dir: Optional[Path] = None,
             audit.record("restart", obj=h.agent_id,
                          result="ok" if rr.get("ok") else "failed",
                          duration_ms=int(rr.get("duration_ms", 0)), detail=rr)
-        # 邮件派发（处置动作随附）
-        alert = dispatcher.dispatch(h, decision, patrol_id, dry_run=dry)
-        alerts.append(alert)
-        audit.record("alert_dispatch", obj=h.agent_id,
+        # 邮件派发延后到批次末尾：逐条静默判定保留，批次合并为一封邮件，
+        # 避免 22 条告警连发触发 QQ SMTP 限流断连（WO-OPS-20261018-016）。
+        pending_alerts.append((h, decision))
+
+    try:
+        alerts = dispatcher.dispatch_digest(pending_alerts, patrol_id, dry_run=dry)
+    except Exception as e:      # 合并投递异常不得中断巡检与报告落盘
+        alerts = [{"agent_id": h.agent_id, "verdict": h.verdict,
+                   "action": d.get("action"), "event_key": "", "subject": "", "sent": False,
+                   "mode": "exception", "error": f"{type(e).__name__}: {e}"}
+                  for h, d in pending_alerts]
+    for alert in alerts:
+        audit.record("alert_dispatch", obj=alert.get("agent_id", ""),
                      result=("sent" if alert.get("sent") else str(alert.get("mode", ""))),
                      detail={"subject": alert.get("subject", ""), "error": alert.get("error", ""),
-                             "action": decision["action"]})
+                             "action": alert.get("action", "")})
 
     # 4b) INS-008 日志配额探针（与 24h 巡检同一心跳；不改变健康判定与 26h 判死）
     try:

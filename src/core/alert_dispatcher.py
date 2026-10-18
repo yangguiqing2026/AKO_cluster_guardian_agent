@@ -166,6 +166,44 @@ class AlertDispatcher:
                                "subject": subject, "sent": False, "mode": "", "error": ""}
         return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
 
+    def dispatch_digest(self, items: List[Tuple[AgentHealth, Dict[str, Any]]],
+                        patrol_id: str, dry_run: bool = False) -> List[Dict[str, Any]]:
+        """按巡检批次合并为单封汇总邮件后一次投递（WO-OPS-20261018-016）。
+
+        背景：2026-10-18 05:30 巡检连续投递 22 封告警，QQ SMTP 在批量投递中途
+        断连（SMTPServerDisconnected），后半批告警投递失败。逐条静默判定与逐条
+        结果留痕保持不变，仅把"逐条发信"合并为"每批一封"，避免触发发件端限流。
+        """
+        outs: List[Dict[str, Any]] = []
+        eligible: List[Dict[str, Any]] = []
+        bodies: List[str] = []
+        for health, decision in items:
+            event_key, subject, body = self.build_alert(health, decision, patrol_id)
+            out: Dict[str, Any] = {"agent_id": health.agent_id, "verdict": health.verdict,
+                                   "action": decision.get("action"), "event_key": event_key,
+                                   "subject": subject, "sent": False, "mode": "", "error": ""}
+            outs.append(out)
+            if self._prepare_message(event_key, out, dry_run=dry_run):
+                eligible.append(out)
+                bodies.append(body)
+        if not eligible:
+            return outs
+        digest_subject = f"{self.subject_prefix} - 值守巡检汇总（{len(eligible)} 条）"
+        digest_body = (
+            f"【AKO-Guardian 值守巡检汇总】\n"
+            f"时间: {self._clock().strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)\n"
+            f"批次: {patrol_id}\n"
+            f"本批告警: {len(eligible)} 条（逐条明细见下）\n\n"
+            + "\n\n" + ("=" * 60) + "\n\n" + "\n\n".join(bodies)
+        )
+        ok = bool(self.notifier.send_email(digest_subject, digest_body))
+        for out in eligible:
+            out["mode"] = "live"
+            out["sent"] = ok
+            if not ok:
+                out["error"] = "send_email 返回失败（详见 netwatch notifier 日志；本批合并投递）"
+        return outs
+
     def dispatch_quota(self, agent_id: str, level: str, message: str, patrol_id: str,
                        dry_run: bool = False) -> Dict[str, Any]:
         """派发 INS-008 日志配额告警（warn/critical），复用同一 netwatch 通道与静默窗口。"""
@@ -189,30 +227,37 @@ class AlertDispatcher:
                                "sent": False, "mode": "", "error": ""}
         return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
 
-    def _dispatch_message(self, event_key: str, subject: str, body: str,
-                          out: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
-        """公共发送链：通道可用性 → 静默窗口 → 演练 → 配置预检 → 实发。"""
+    def _prepare_message(self, event_key: str, out: Dict[str, Any],
+                         dry_run: bool = False) -> bool:
+        """发送前判定链：通道 → 静默窗口 → 演练 → 配置预检；返回是否可实发。"""
         if self.notifier is None:
             out["mode"] = "channel_unavailable"
             out["error"] = self.load_error or "netwatch 通道不可用"
-            return out
+            return False
         silence = int((self.notifier.config.get("monitor", {}) or {}).get("alert_silence_minutes", 180))
         if not self.notifier.alert_state.should_send(event_key, silence):
             out["mode"] = "suppressed"
             out["error"] = f"静默窗口内（{silence} 分钟）"
-            return out
+            return False
         if dry_run:
             out["mode"] = "dry_run"
             out["error"] = "演练模式：未实发"
-            return out
+            return False
         # 事前检查，给出精确失败原因（netwatch send_email 失败时信息有限）
         if not getattr(self.notifier, "email", ""):
             out["mode"] = "live"
             out["error"] = "收件人邮箱未配置（notification.email）"
-            return out
+            return False
         if not getattr(self.notifier, "smtp_password", ""):
             out["mode"] = "live"
             out["error"] = "SMTP_PASS 未设置（环境变量缺失，与 netwatch 同源）"
+            return False
+        return True
+
+    def _dispatch_message(self, event_key: str, subject: str, body: str,
+                          out: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+        """公共发送链：通道可用性 → 静默窗口 → 演练 → 配置预检 → 实发。"""
+        if not self._prepare_message(event_key, out, dry_run=dry_run):
             return out
         ok = bool(self.notifier.send_email(subject, body))
         out["mode"] = "live"
