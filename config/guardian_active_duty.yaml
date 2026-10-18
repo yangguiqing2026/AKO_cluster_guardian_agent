@@ -84,6 +84,19 @@ remediation:
       workdir: "D:\\AKO\\AKO_hub"
       timeout_seconds: 120
 
+# ── INS-013 看板漏登巡检（WO-LEG-20261019-001-S1 T3） ──────
+# 法源：白皮书 v1.2.0 §6.2——手机指令 10 分钟内必须登板；
+#       月儿有活动（心跳/回执）而板无新行 → 疑似漏登告警挂账。
+# 只读看板/消息文件，不代登板、不判死。阈值 10 分钟可按令调整。
+board_leak:
+  enabled: true
+  board_path: "E:\\AKOBUILD\\AKO_knowledge_base\\AKO_inbox\\_channel\\_board\\duty_board.jsonl"
+  activity_path: "E:\\AKOBUILD\\AKO_knowledge_base\\AKO_inbox\\_channel\\_board\\yueyue_activity.json"
+  message_dirs:
+    - "E:\\AKOBUILD\\AKO_knowledge_base\\AKO_inbox\\_channel\\kimi_to_yueer"
+    - "E:\\AKOBUILD\\AKO_knowledge_base\\AKO_inbox\\_channel\\yueer_to_kimi"
+  threshold_minutes: 10
+
 # ── 告警通道（P0-3：复用 netwatch 发件模块与配置，禁止第二套 SMTP） ──
 notification:
   subject_prefix: "AKO-Guardian 值守告警"

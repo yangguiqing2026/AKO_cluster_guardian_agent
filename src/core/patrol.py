@@ -24,6 +24,7 @@ import yaml
 
 from .alert_dispatcher import AlertDispatcher
 from .audit_log import AuditLog
+from .board_leak_probe import run_board_leak_probe
 from .health_probe import (VERDICT_DEGRADED, VERDICT_DOWN, VERDICT_HEALTHY, VERDICT_UNKNOWN,
                            default_checkers, load_roster, now_beijing, probe_fleet)
 from .quota_probe import run_quota_probe
@@ -142,6 +143,18 @@ def run_patrol(repo_dir: Optional[Path] = None,
         audit.record("log_quota_probe_error", obj="fleet", result="failed",
                      detail={"error": quota_summary["error"], "patrol_id": patrol_id})
 
+    # 4c) INS-013 看板漏登巡检（WO-LEG-20261019-001-S1 T3；未配置 enabled 时不改变旧行为）
+    try:
+        board_summary = run_board_leak_probe(
+            repo, cfg, audit=audit, dispatcher=dispatcher,
+            clock=clock, dry_run=dry, patrol_id=patrol_id,
+        )
+    except Exception as e:      # 探针故障不得阻断巡检主流程，但必须留痕
+        board_summary = {"probe": "INS-013", "error": f"{type(e).__name__}: {e}",
+                         "leaks": [], "alerts": []}
+        audit.record("board_leak_probe_error", obj="board", result="failed",
+                     detail={"error": board_summary["error"], "patrol_id": patrol_id})
+
     # 5) 巡检报告落盘
     duration_ms = int((time.monotonic() - t0) * 1000)
     counts: Dict[str, int] = {}
@@ -159,6 +172,7 @@ def run_patrol(repo_dir: Optional[Path] = None,
         "mail_channel": "netwatch" if dispatcher.notifier is not None else "unavailable",
         "mail_channel_error": dispatcher.load_error,
         "quota": quota_summary,
+        "board_leak": board_summary,
         "duration_ms": duration_ms,
     }
     report_dir.mkdir(parents=True, exist_ok=True)

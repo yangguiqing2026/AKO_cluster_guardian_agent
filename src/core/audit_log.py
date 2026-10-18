@@ -25,6 +25,8 @@ AUDIT_ACTIONS = (
     "log_quota_recover", "log_quota_manual_override", "log_quota_probe_error",
     # 工单收件通道（WO-OPS-20261018-016）
     "workorder_received",
+    # 看板漏登巡检（WO-LEG-20261019-001-S1 T3 / INS-013）
+    "board_leak_detected", "board_leak_alert", "board_leak_probe_error",
 )
 
 

@@ -227,6 +227,36 @@ class AlertDispatcher:
                                "sent": False, "mode": "", "error": ""}
         return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
 
+    def dispatch_board_leak(self, leak: Dict[str, Any], patrol_id: str,
+                            dry_run: bool = False) -> Dict[str, Any]:
+        """派发 INS-013 看板漏登告警（WO-LEG-20261019-001-S1 T3）。
+
+        复用同一 netwatch 通道与静默窗口；每类/每标识一个 event_key，
+        避免同一漏登项在静默窗口内重复轰炸。
+        """
+        kind = str(leak.get("kind", "message"))
+        ident = str(leak.get("id", ""))
+        event_key = f"guardian:board_leak:{kind}:{ident}"
+        kind_text = "消息漏登" if kind == "message" else "活动漏登"
+        subject = f"{self.subject_prefix} - 看板{kind_text} - {ident}"
+        body = (
+            f"【AKO-Guardian 看板漏登告警】\n"
+            f"时间: {self._clock().strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)\n"
+            f"类型: {kind_text}\n"
+            f"标识: {ident}\n"
+            f"文件/活动源: {leak.get('file', '')}\n"
+            f"已超阈值: {leak.get('age_minutes', '?')} 分钟"
+            f"（阈值 {leak.get('threshold_minutes', '?')} 分钟）\n"
+            f"判定: {leak.get('detail', '')}\n"
+            f"guardian处置动作: 仅告警（登记挂账，不代登板、不判死）\n"
+            f"巡查批次: {patrol_id or '—'}\n"
+            f"\n—— 本邮件由 AKO_cluster_guardian_agent 看板漏登巡检（INS-013）自动发出"
+        )
+        out: Dict[str, Any] = {"kind": kind, "id": ident,
+                               "event_key": event_key, "subject": subject,
+                               "sent": False, "mode": "", "error": ""}
+        return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
+
     def _prepare_message(self, event_key: str, out: Dict[str, Any],
                          dry_run: bool = False) -> bool:
         """发送前判定链：通道 → 静默窗口 → 演练 → 配置预检；返回是否可实发。"""
