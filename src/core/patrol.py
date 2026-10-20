@@ -40,6 +40,44 @@ def load_active_duty_config(path: Optional[Path] = None) -> Dict[str, Any]:
         return yaml.safe_load(f) or {}
 
 
+_WEEKDAY_NAMES = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
+def parse_schedule_weekday(value: Any) -> Optional[int]:
+    """解析 patrol.schedule_weekday。
+
+    支持 mon/tue/.../sun 或 0(周一)~6(周日)；空值/缺省/非法值 → None（按每日调度），
+    保持旧配置的向后兼容。
+    """
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in _WEEKDAY_NAMES:
+        return _WEEKDAY_NAMES[text]
+    try:
+        number = int(text)
+    except ValueError:
+        return None
+    return number if 0 <= number <= 6 else None
+
+
+def is_patrol_due(now: datetime, schedule_time: str, schedule_weekday: Any,
+                  has_run_today: bool) -> bool:
+    """巡检调度判定（纯函数）：每日 HH:MM 或每周指定星期几 HH:MM，当天最多一次。"""
+    if has_run_today:
+        return False
+    try:
+        hour, minute = (int(x) for x in str(schedule_time).split(":"))
+    except (TypeError, ValueError):
+        return False
+    if now.hour != hour or now.minute != minute:
+        return False
+    weekday = parse_schedule_weekday(schedule_weekday)
+    return weekday is None or now.weekday() == weekday
+
+
 def run_patrol(repo_dir: Optional[Path] = None,
                config: Optional[Dict[str, Any]] = None,
                *,
@@ -92,6 +130,13 @@ def run_patrol(repo_dir: Optional[Path] = None,
     # 3) 告警通道（netwatch 复用；不可用时降级为仅留痕，不阻断巡检）
     dispatcher = AlertDispatcher(cfg, netwatch_dir=netwatch_dir, clock=clock)
 
+    # 巡检结果计数（周报正文与报告共用）
+    counts: Dict[str, int] = {}
+    for h in healths:
+        counts[h.verdict] = counts.get(h.verdict, 0) + 1
+    patrol_cfg = cfg.get("patrol", {}) or {}
+    weekly_report = bool(patrol_cfg.get("weekly_report", False))
+
     # 4) 决策 + 处置 + 派发
     policy = RestartPolicy(cfg, state_dir, clock=clock)
     pending_alerts: List[Tuple[AgentHealth, Dict[str, Any]]] = []
@@ -118,7 +163,12 @@ def run_patrol(repo_dir: Optional[Path] = None,
         pending_alerts.append((h, decision))
 
     try:
-        alerts = dispatcher.dispatch_digest(pending_alerts, patrol_id, dry_run=dry)
+        if weekly_report:
+            # 周报模式：每周一巡检只发一封汇总邮件（无告警也发，作为周度状态回执）。
+            alerts = [dispatcher.dispatch_weekly_summary(
+                pending_alerts, patrol_id, summary_counts=counts, dry_run=dry)]
+        else:
+            alerts = dispatcher.dispatch_digest(pending_alerts, patrol_id, dry_run=dry)
     except Exception as e:      # 合并投递异常不得中断巡检与报告落盘
         alerts = [{"agent_id": h.agent_id, "verdict": h.verdict,
                    "action": d.get("action"), "event_key": "", "subject": "", "sent": False,
@@ -157,9 +207,6 @@ def run_patrol(repo_dir: Optional[Path] = None,
 
     # 5) 巡检报告落盘
     duration_ms = int((time.monotonic() - t0) * 1000)
-    counts: Dict[str, int] = {}
-    for h in healths:
-        counts[h.verdict] = counts.get(h.verdict, 0) + 1
     summary: Dict[str, Any] = {
         "patrol_id": patrol_id,
         "timestamp": clock().isoformat(),

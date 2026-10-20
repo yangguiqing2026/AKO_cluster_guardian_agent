@@ -209,6 +209,37 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(outs[0]["mode"], "channel_unavailable")
         self.assertFalse(outs[0]["sent"])
 
+    # ── 每周巡检周报（2026-10-20：每周一 09:00 固定一封） ──
+    def test_weekly_summary_sends_even_when_no_alerts(self):
+        d = self._dispatcher_with_fake(password="secret")
+        out = d.dispatch_weekly_summary([], "p_week", {"HEALTHY": 10}, dry_run=False)
+        self.assertTrue(out["sent"])
+        self.assertEqual(out["verdict"], "WEEKLY_REPORT")
+        self.assertEqual(len(d.notifier.sent), 1)
+        subject, body = d.notifier.sent[0]
+        self.assertIn("周报", subject)
+        self.assertIn("HEALTHY=10", body)
+        self.assertIn("无异常告警", body)
+
+    def test_weekly_summary_includes_all_alerts_and_bypasses_silence(self):
+        d = self._dispatcher_with_fake(password="secret")
+        items = [(make_health("AKO_a_agent"), make_decision()),
+                 (make_health("AKO_b_agent"), make_decision())]
+        first = d.dispatch_weekly_summary(items, "p1", {"DOWN": 2}, dry_run=False)
+        second = d.dispatch_weekly_summary(items, "p2", {"DOWN": 2}, dry_run=False)
+        self.assertTrue(first["sent"] and second["sent"])
+        self.assertEqual(len(d.notifier.sent), 2, "周报不受逐条静默窗口限制")
+        body = d.notifier.sent[0][1]
+        self.assertIn("AKO_a_agent", body)
+        self.assertIn("AKO_b_agent", body)
+
+    def test_weekly_summary_dry_run_does_not_send(self):
+        d = self._dispatcher_with_fake(password="secret")
+        out = d.dispatch_weekly_summary([], "p_week", {"HEALTHY": 3}, dry_run=True)
+        self.assertEqual(out["mode"], "dry_run")
+        self.assertFalse(out["sent"])
+        self.assertEqual(len(d.notifier.sent), 0)
+
     # ── INS-008 配额告警（同一通道 / 同一静默窗口） ──
     def test_dispatch_quota_critical_sends_error_notice(self):
         d = self._dispatcher_with_fake(password="secret")

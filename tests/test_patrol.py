@@ -104,5 +104,35 @@ class TestRunPatrol(unittest.TestCase):
         self.assertEqual(len(data["healths"]), 3)
 
 
+class TestPatrolSchedule(unittest.TestCase):
+    """周度调度（2026-10-20：每周一 09:00；缺省保持每日）。"""
+
+    MONDAY_0900 = datetime(2026, 10, 19, 9, 0, tzinfo=hp.BEIJING_TZ)   # 周一
+    TUESDAY_0900 = datetime(2026, 10, 20, 9, 0, tzinfo=hp.BEIJING_TZ)  # 周二
+
+    def test_parse_weekday_names_and_numbers(self):
+        self.assertEqual(patrol.parse_schedule_weekday("mon"), 0)
+        self.assertEqual(patrol.parse_schedule_weekday("SUN"), 6)
+        self.assertEqual(patrol.parse_schedule_weekday("0"), 0)
+        self.assertEqual(patrol.parse_schedule_weekday("6"), 6)
+        self.assertIsNone(patrol.parse_schedule_weekday(""))
+        self.assertIsNone(patrol.parse_schedule_weekday(None))
+        self.assertIsNone(patrol.parse_schedule_weekday("funday"))
+        self.assertIsNone(patrol.parse_schedule_weekday("9"))
+
+    def test_weekly_due_only_on_configured_weekday(self):
+        self.assertTrue(patrol.is_patrol_due(self.MONDAY_0900, "09:00", "mon", False))
+        self.assertFalse(patrol.is_patrol_due(self.TUESDAY_0900, "09:00", "mon", False))
+        self.assertFalse(patrol.is_patrol_due(self.MONDAY_0900, "09:01", "mon", False))
+
+    def test_daily_when_weekday_absent_or_invalid(self):
+        self.assertTrue(patrol.is_patrol_due(self.TUESDAY_0900, "09:00", None, False))
+        self.assertTrue(patrol.is_patrol_due(self.TUESDAY_0900, "09:00", "", False))
+        self.assertTrue(patrol.is_patrol_due(self.TUESDAY_0900, "09:00", "funday", False))
+
+    def test_already_run_today_blocks_second_dispatch(self):
+        self.assertFalse(patrol.is_patrol_due(self.MONDAY_0900, "09:00", "mon", True))
+
+
 if __name__ == "__main__":
     unittest.main()

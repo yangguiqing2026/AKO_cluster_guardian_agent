@@ -629,19 +629,18 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
         not in ("1", "true", "yes")
 
     # ── 主动值守巡检调度（WO-HAI-20261005-001：24h 定时，验收可分钟级覆盖） ──
-    from src.core.patrol import load_active_duty_config, run_patrol
+    from src.core.patrol import is_patrol_due, load_active_duty_config, run_patrol
     active_cfg = load_active_duty_config(Path(active_duty_config) if active_duty_config else None)
     patrol_cfg = active_cfg.get("patrol", {}) or {}
-    try:
-        p_hour, p_minute = (int(x) for x in str(patrol_cfg.get("schedule_time", "05:30")).split(":"))
-    except ValueError:
-        p_hour, p_minute = 5, 30
+    patrol_time = str(patrol_cfg.get("schedule_time", "05:30"))
+    patrol_weekday = patrol_cfg.get("schedule_weekday")
     interval_override = max(0, int(patrol_interval_seconds))
     last_patrol_at = time.monotonic()
     if interval_override > 0:
         print(f"[Guardian] 主动值守调度: 间隔覆盖 {interval_override}s")
     else:
-        print(f"[Guardian] 主动值守调度: 每日 {p_hour:02d}:{p_minute:02d}")
+        weekday_label = str(patrol_weekday).strip().lower() if patrol_weekday else "每天"
+        print(f"[Guardian] 主动值守调度: {weekday_label} {patrol_time}")
 
     running = True
 
@@ -684,8 +683,8 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
             if interval_override > 0:
                 patrol_due = (time.monotonic() - last_patrol_at) >= interval_override
             else:
-                patrol_due = (now.hour == p_hour and now.minute == p_minute
-                              and not _has_run_today("active_duty_patrol", today_str))
+                patrol_due = is_patrol_due(now, patrol_time, patrol_weekday,
+                                           _has_run_today("active_duty_patrol", today_str))
             if patrol_due:
                 print(f"[Guardian] 主动值守巡检触发 at {timestamp}")
                 p_summary = run_patrol(SOURCE_DIR, active_cfg,

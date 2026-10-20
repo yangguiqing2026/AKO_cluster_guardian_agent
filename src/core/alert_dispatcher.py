@@ -204,6 +204,48 @@ class AlertDispatcher:
                 out["error"] = "send_email 返回失败（详见 netwatch notifier 日志；本批合并投递）"
         return outs
 
+    def dispatch_weekly_summary(self, items: List[Tuple[AgentHealth, Dict[str, Any]]],
+                                patrol_id: str, summary_counts: Dict[str, int],
+                                dry_run: bool = False) -> Dict[str, Any]:
+        """每周巡检周报：**无论有无告警**固定一封汇总邮件（2026-10-20 起）。
+
+        背景：2026-10-19 全舰 22 条 DOWN/DEGRADED 告警按批合并后，用户仍要求把
+        例行巡检收敛为"每周一 09:00 一封"。周报绕过逐条静默窗口（它本身就是
+        静默机制的替代），正文包含全舰计数与全部异常明细。
+        """
+        details = [self.build_alert(h, d, patrol_id)[2] for h, d in items]
+        now = self._clock()
+        counts_text = " / ".join(f"{k}={v}" for k, v in sorted(summary_counts.items())) or "—"
+        subject = f"{self.subject_prefix} - 每周值守巡检周报 - {now.strftime('%Y-%m-%d')}"
+        body = (
+            f"【AKO-Guardian 每周值守巡检周报】\n"
+            f"时间: {now.strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)\n"
+            f"批次: {patrol_id}\n"
+            f"全舰计数: {counts_text}\n"
+            f"异常告警: {len(details)} 条\n\n"
+            + ("\n\n" + ("=" * 60) + "\n\n" + "\n\n".join(details) if details
+               else "本周期无异常告警。\n")
+            + "\n\n—— 本邮件由 AKO_cluster_guardian_agent 每周值守巡检自动发出"
+              "（复用 netwatch 发件通道）"
+        )
+        out: Dict[str, Any] = {"agent_id": "fleet", "verdict": "WEEKLY_REPORT",
+                               "action": "weekly_report", "event_key": "guardian:weekly_report",
+                               "subject": subject, "sent": False, "mode": "", "error": ""}
+        if self.notifier is None:
+            out["mode"] = "channel_unavailable"
+            out["error"] = self.load_error or "netwatch 通道不可用"
+            return out
+        if dry_run:
+            out["mode"] = "dry_run"
+            out["error"] = "演练模式：未实发"
+            return out
+        ok = bool(self.notifier.send_email(subject, body))
+        out["mode"] = "live"
+        out["sent"] = ok
+        if not ok:
+            out["error"] = "send_email 返回失败（详见 netwatch notifier 日志；周报投递）"
+        return out
+
     def dispatch_quota(self, agent_id: str, level: str, message: str, patrol_id: str,
                        dry_run: bool = False) -> Dict[str, Any]:
         """派发 INS-008 日志配额告警（warn/critical），复用同一 netwatch 通道与静默窗口。"""

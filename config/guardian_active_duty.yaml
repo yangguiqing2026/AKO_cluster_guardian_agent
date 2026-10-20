@@ -10,10 +10,12 @@ meta:
   version: "1.0.0"
   date: "2026-10-05"
 
-# ── 巡检调度（P1-2a：24 小时定时巡检） ─────────────────────
+# ── 巡检调度（2026-10-20 起：每周一 09:00 一封周报） ───────
 patrol:
-  interval_hours: 24            # 值守巡检间隔（验收演练可经 CLI --patrol-interval-seconds 临时调小）
-  schedule_time: "05:30"        # daemon 模式每日触发时间（北京时间，避开 00:30~04:00 既有钩子窗口）
+  interval_hours: 168           # 值守巡检间隔（周度；验收演练可经 CLI --patrol-interval-seconds 临时调小）
+  schedule_time: "09:00"        # daemon 模式触发时间（北京时间）
+  schedule_weekday: "mon"       # 每周一；留空/删除 = 每日（旧行为）
+  weekly_report: true           # 周报模式：无论有无告警固定发一封汇总邮件
   alert_silence_minutes: 180    # 同一告警静默窗口（防止告警风暴）
   probe_timeout_seconds: 5      # 单探活项超时
   dry_run: false                # true = 只演练不实发邮件（演练/单元测试用）
@@ -58,11 +60,7 @@ probes:
     AKO_cluster_guardian_agent:
       checks:
         - {type: process, match: "AKO_cluster_guardian_agent"}
-  extra_agents:                                          # 非注册实体的附加探活目标（演练沙箱专用，不指向生产 Agent）
-    AKO_sandbox_probe_agent:
-      registry_status: "sandbox"
-      checks:
-        - {type: port, port: 59999}
+  extra_agents: {}                                       # 非注册实体的附加探活目标；空 = 不探（勿保留演练沙箱，源：心跳修复工单）
 
 # ── 分级与放行（铁律2：仅 S 级可进入全自动候选池） ──────────
 tiers:
