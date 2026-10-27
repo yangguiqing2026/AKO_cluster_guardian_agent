@@ -30,3 +30,15 @@ instance_lock:
 # example:
 #   param1: "value1"
 #   param2: 100
+
+# WO-Watcher 心跳探针（WO-OPS-20261019-024；2026-10-27 分通道聚合——
+# watcher 自 claim 模式起按通道写心跳，任一通道活即 HEALTHY，全部失效才进 STALE 周期）
+watcher_probe:
+  enabled: true
+  interval_seconds: 60
+  max_age_minutes: 11
+  heartbeat_files:
+    - "E:\\AKOBUILD\\AKO_law_vault\\_wo\\_flags\\watcher_heartbeat_cc.txt"
+    - "E:\\AKOBUILD\\AKO_law_vault\\_wo\\_flags\\watcher_heartbeat_cx.txt"
+  task_name: "AKO-YueyueServer-WO-Watcher"
+

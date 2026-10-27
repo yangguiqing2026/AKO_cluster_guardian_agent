@@ -12,9 +12,8 @@ meta:
 
 # ── 巡检调度（2026-10-20 起：每周一 09:00 一封周报） ───────
 patrol:
-  interval_hours: 168           # 值守巡检间隔（周度；验收演练可经 CLI --patrol-interval-seconds 临时调小）
+  interval_hours: 24            # 值守巡检间隔（每日；验收演练可经 CLI --patrol-interval-seconds 临时调小）
   schedule_time: "09:00"        # daemon 模式触发时间（北京时间）
-  schedule_weekday: "mon"       # 每周一；留空/删除 = 每日（旧行为）
   weekly_report: true           # 周报模式：无论有无告警固定发一封汇总邮件
   alert_silence_minutes: 180    # 同一告警静默窗口（防止告警风暴）
   probe_timeout_seconds: 5      # 单探活项超时
@@ -23,7 +22,20 @@ patrol:
 # ── 探活协议（P1-2b：代理探活，存量 Agent 无需改造） ────────
 # 判定规则: process/port/http 任一 fail → DOWN；log/heartbeat fail → DEGRADED；
 #           全部 skipped → UNKNOWN；其余 → HEALTHY
+# ── 巡检异常送诊（P6：异常直接转 Clinic 诊断）────────────────
+clinic_handoff:
+  enabled: true
+  verdicts: ["DEGRADED", "DOWN"]
+  # 巡检自身与 Clinic 自身不送诊，避免自诊循环
+  exclude_agents:
+    - "AKO_cluster_guardian_agent"
+    - "AKO_clinic_agent"
+
 probes:
+  # 生产巡查只纳入 active Agent；staging/orphan/standby 不进入生产告警。
+  include_statuses: ["active"]
+  exclude_lifecycle_states: ["staging", "training", "dormant"]
+  include_extra_agents: false
   defaults:
     checks:
       - {type: process}                                  # 进程 cmdline 或工作目录含 Agent 名
@@ -34,13 +46,33 @@ probes:
         - {type: process, match: "AKO_hub"}
         - {type: port, port: 8080}
         - {type: port, port: 5000}
+    AKO_hub_agent:
+      checks:
+        - {type: port, port: 8080}
+        - {type: port, port: 5000}
     AKO_registry_agent:
       checks:
-        - {type: process, match: "AKO_registry_agent"}
         - {type: port, port: 5024}
+    AKO_hub_intake_agent:
+      checks:
+        - {type: port, port: 5026}
+        - {type: log, max_age_hours: 24}
+    AKO_knowledge_agent:
+      checks:
+        - {type: port, port: 8000}
+        - {type: log, max_age_hours: 24}
     AKO_identity_service:
       checks:
         - {type: port, port: 5025}
+    AKO_identity_service_agent:
+      checks:
+        - {type: port, port: 5025}
+    AKO_qc_agent:
+      checks:
+        - {type: port, port: 5001}
+    AKO_web_consult_agent:
+      checks:
+        - {type: port, port: 7863}
     AKO_knowledge:
       checks:
         - {type: port, port: 8000}
@@ -94,6 +126,31 @@ board_leak:
     - "E:\\AKOBUILD\\AKO_knowledge_base\\AKO_inbox\\_channel\\kimi_to_yueer"
     - "E:\\AKOBUILD\\AKO_knowledge_base\\AKO_inbox\\_channel\\yueer_to_kimi"
   threshold_minutes: 10
+
+# ── WO-Watcher 外挂心跳探针（WO-OPS-20261019-024） ──────────
+# 每分钟探测 watcher_heartbeat.txt；判定阈值 ≥2×心跳周期（5min → 11min）。
+# "每分钟探测"是频率，"11min 无更新"才是判死阈值，两者不得混用。
+# 失效顺序：先经 netwatch 通道告警 → 人工确认文件存在且含当日日期 → 才拉起；
+# 同一连续失效周期最多拉起一次；24h 拉起次数受 P0-5 口径上限约束。
+# 边界：不改任务定义、不建包装脚本、不改 AKO_wo_watcher.mjs、不新建 SMTP。
+watcher_probe:
+  enabled: true
+  interval_seconds: 60
+  # 2026-10-27 分通道聚合：watcher 自 claim 模式起按通道写心跳，
+  # 任一通道活即 HEALTHY；全部失效才进 STALE 周期（watcher_probe._evaluate_channels）。
+  heartbeat_files:
+    - "E:\\AKOBUILD\\AKO_law_vault\\_wo\\_flags\\watcher_heartbeat_cc.txt"
+    - "E:\\AKOBUILD\\AKO_law_vault\\_wo\\_flags\\watcher_heartbeat_cx.txt"
+  heartbeat_file: "E:\\AKOBUILD\\AKO_law_vault\\_wo\\_flags\\watcher_heartbeat.txt"
+  max_age_minutes: 11
+  approval_file: "E:\\AKOBUILD\\AKO_law_vault\\_wo\\_flags\\watcher_pull_approval.txt"
+  task_name: "AKO-YueyueServer-WO-Watcher"
+  pull_enabled: true
+  require_alert_sent: true          # 先告警后执行：告警未送达不得拉起
+  alert_retry_seconds: 300          # 告警通道失败后的重试间隔
+  pull_timeout_seconds: 30
+  max_pulls_per_24h: 3              # 与既有 P0-5 熔断上限一致
+  state_file: "output/state/watcher_probe_state.json"
 
 # ── 告警通道（P0-3：复用 netwatch 发件模块与配置，禁止第二套 SMTP） ──
 notification:
