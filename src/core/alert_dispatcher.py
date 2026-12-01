@@ -104,9 +104,14 @@ def build_notifier_config(config: Dict[str, Any], netwatch_config_path: Path) ->
     notification.setdefault("smtp_host", "smtp.qq.com")
     notification.setdefault("smtp_port", 465)
     notification.setdefault("smtp_password_env", "SMTP_PASS")
-    # 收件人: 工单指定，走 guardian 配置覆盖
+    # 收件人: 邮箱口径统一（2026-12-01）为 yang@akoagent.cn，走 guardian 配置覆盖；
+    # 写入 recipient（收件）而非 email（SMTP 登录账号），登录账号保持与
+    # netwatch 同源，避免 smtp.qq.com 对企业邮箱认证失败。
     if notif_cfg.get("recipient"):
-        notification["email"] = str(notif_cfg["recipient"])
+        notification["recipient"] = str(notif_cfg["recipient"])
+    # netwatch 配置缺失时的兜底登录账号（与 secrets.env SMTP_PASS 同源；
+    # 不得用 recipient 作登录账号——收件口径已切企业邮箱）
+    notification.setdefault("email", "yangguiqing1970@qq.com")
     silence = int((config.get("patrol", {}) or {}).get("alert_silence_minutes", 180))
     return {"notification": notification, "monitor": {"alert_silence_minutes": silence}}
 
@@ -295,6 +300,37 @@ class AlertDispatcher:
             f"\n—— 本邮件由 AKO_cluster_guardian_agent 看板漏登巡检（INS-013）自动发出"
         )
         out: Dict[str, Any] = {"kind": kind, "id": ident,
+                               "event_key": event_key, "subject": subject,
+                               "sent": False, "mode": "", "error": ""}
+        return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)
+
+    def dispatch_watcher_probe(self, evaluation: Dict[str, Any], *,
+                               dry_run: bool = False) -> Dict[str, Any]:
+        """派发 WO-Watcher 心跳失效告警（WO-OPS-20261019-024）。
+
+        复用同一 netwatch 通道与静默窗口；告警在拉起动作之前发出，
+        正文明确后续动作受人工确认文件约束。
+        """
+        event_key = "guardian:watcher_heartbeat:stale"
+        subject = f"{self.subject_prefix} - WO-Watcher 心跳失效"
+        pulls = evaluation.get("pulls_last_24h", 0)
+        cap = evaluation.get("max_pulls_per_24h", 3)
+        body = (
+            f"【AKO-Guardian WO-Watcher 心跳告警】\n"
+            f"时间: {self._clock().strftime('%Y-%m-%d %H:%M:%S')} (UTC+8)\n"
+            f"对象: WO-Watcher（AKO-YueyueServer-WO-Watcher）\n"
+            f"心跳判定: {evaluation.get('verdict', '')}\n"
+            f"异常类型: {evaluation.get('detail', '')}\n"
+            f"心跳文件: {evaluation.get('heartbeat_file', '')}\n"
+            f"最后心跳: {evaluation.get('last_heartbeat', '') or '—'}\n"
+            f"24h 内已拉起: {pulls} 次（上限 {cap} 次）\n"
+            "guardian处置动作: 先发本告警；检查人工确认文件存在且含当日日期后，"
+            "才执行任务拉起；同一失效周期最多拉起一次\n"
+            "\n—— 本邮件由 AKO_cluster_guardian_agent WO-Watcher 外挂心跳探针自动发出"
+            "（复用 netwatch 发件通道）"
+        )
+        out: Dict[str, Any] = {"agent_id": "AKO_wo_watcher",
+                               "verdict": evaluation.get("verdict", ""),
                                "event_key": event_key, "subject": subject,
                                "sent": False, "mode": "", "error": ""}
         return self._dispatch_message(event_key, subject, body, out, dry_run=dry_run)

@@ -112,7 +112,8 @@ class TestBuildNotifierConfig(unittest.TestCase):
         cfg = make_config(NETWATCH_DIR)
         out = ad.build_notifier_config(cfg, nj)
         self.assertEqual(out["notification"]["smtp_host"], "smtp.exmail.qq.com")  # 同源配置优先
-        self.assertEqual(out["notification"]["email"], "yangguiqing1970@qq.com")  # 工单收件人覆盖
+        self.assertEqual(out["notification"]["email"], "other@example.com")  # SMTP 登录账号不收收件覆盖
+        self.assertEqual(out["notification"]["recipient"], "yangguiqing1970@qq.com")  # 收件口径覆盖
 
 
 class TestDispatch(unittest.TestCase):

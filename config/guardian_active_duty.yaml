@@ -155,7 +155,7 @@ watcher_probe:
 # ── 告警通道（P0-3：复用 netwatch 发件模块与配置，禁止第二套 SMTP） ──
 notification:
   subject_prefix: "AKO-Guardian 值守告警"
-  recipient: "yangguiqing1970@qq.com"                     # 工单指定收件人（走配置可覆盖）
+  recipient: "yang@akoagent.cn"                          # 收件口径统一（2026-12-01）；SMTP 登录账号仍走 netwatch 同源 QQ 邮箱
   netwatch_dir: "D:\\AKO\\AKO_netwatch_agent"             # 发件模块唯一来源（importlib 绝对路径载入 notifier.py）
   netwatch_config_json: "AKO_netwatch_agent_config.json"  # netwatch 侧配置（缺失时回退本文件 notification 段）
   # SMTP_PASS 由环境变量提供（与 netwatch 同源，禁止落盘/硬编码）
