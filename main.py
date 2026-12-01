@@ -21,8 +21,11 @@ SOURCE_DIR = Path(__file__).resolve().parent
 AKO_ROOT = SOURCE_DIR.parent  # D:/AKO
 REGISTRY_AGENTS_DIR = AKO_ROOT / "AKO_registry_agent" / "registry_db" / "agents"
 CLINIC_DIAGNOSIS_QUEUE_DIR = AKO_ROOT / "AKO_clinic_agent" / "interface" / "diagnosis_queue"
-CLINIC_INBOX_DIR = AKO_ROOT / "AKO_clinic_agent" / "inbox"
+CLINIC_INBOX_DIR = AKO_ROOT / "AKO_clinic_agent" / "interface" / "inbox"
 GIT_METADATA_CACHE = AKO_ROOT / "AKO_hub" / "git_metadata_cache.json"
+REPAIR_CASES_PATH = SOURCE_DIR / "output" / "state" / "repair_cases.json"
+REGISTRY_HEALTH_URL = (
+    "http://127.0.0.1:5024/ako/api/v1/registry/agents/{agent_id}/health")
 
 # ── IPC 路径常量 ─────────────────────────────────────────────────────
 GUARDIAN_PIPE_PATH = AKO_ROOT / "AKO_hub" / "system" / "pipes" / "guardian_ipc.pipe"
@@ -154,11 +157,29 @@ def _inspect_checkup_period(agents: List[Dict], date_str: str, seq: int) -> List
     return results
 
 
+def _real_diagnosis_files() -> List[Path]:
+    """正式诊断书列表：排除 is_selftest 自测单（2026-12-01 口径统一）。
+
+    自测单仍留在队列供追溯，但不计入积压/抽查统计，避免与真病员混淆。
+    损坏或不可读的单据按正式单计入，避免漏报积压。
+    """
+    real: List[Path] = []
+    for path in CLINIC_DIAGNOSIS_QUEUE_DIR.glob("DS-*.json"):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("is_selftest"):
+                continue
+        except (OSError, ValueError):
+            pass
+        real.append(path)
+    return real
+
+
 def _inspect_clinic_backlog(date_str: str, seq: int) -> List[Dict]:
     """INS-002: Clinic 队列积压检查"""
     results = []
     if CLINIC_DIAGNOSIS_QUEUE_DIR.exists():
-        queue_files = list(CLINIC_DIAGNOSIS_QUEUE_DIR.glob("DS-*.json"))
+        queue_files = _real_diagnosis_files()
         pending_count = len(queue_files)
         if pending_count > 5:
             results.append({
@@ -263,7 +284,7 @@ def _inspect_spot_check(date_str: str, seq: int) -> List[Dict]:
     results = []
     if not CLINIC_DIAGNOSIS_QUEUE_DIR.exists():
         return results
-    queue_files = list(CLINIC_DIAGNOSIS_QUEUE_DIR.glob("DS-*.json"))
+    queue_files = _real_diagnosis_files()
     if not queue_files:
         return results
     sample_size = max(1, int(len(queue_files) * 0.05))
@@ -402,6 +423,205 @@ def _write_output(outputs: List[Dict], output_dir: Path) -> Dict[str, int]:
             alert_count += 1
 
     return {"requests_written": req_count, "alerts_written": alert_count}
+
+
+def _next_clinic_request_seq(date_str: str, output_dir: Path) -> int:
+    """当天已用最大 REQ 序号 + 1，避免与定时钩子的预约单撞号。"""
+    dirs = [output_dir / "request_queue", CLINIC_INBOX_DIR,
+            CLINIC_INBOX_DIR / "processed", CLINIC_INBOX_DIR / "rejected"]
+    max_seq = 0
+    for directory in dirs:
+        if not directory.exists():
+            continue
+        for path in directory.glob(f"REQ-{date_str}-*.json"):
+            try:
+                seq = int(path.stem.split("-")[-1])
+            except (ValueError, IndexError):
+                continue
+            max_seq = max(max_seq, seq)
+    return max_seq + 1
+
+
+def _open_clinic_targets(date_str: str) -> set:
+    """Clinic inbox（未处置）与当天 processed 中的目标 Agent。"""
+    targets: set = set()
+    for directory, pattern in (
+        (CLINIC_INBOX_DIR, "REQ-*.json"),
+        (CLINIC_INBOX_DIR / "processed", f"REQ-{date_str}-*.json"),
+    ):
+        if not directory.exists():
+            continue
+        for path in directory.glob(pattern):
+            try:
+                item = json.loads(path.read_text(encoding="utf-8-sig"))
+                name = str((item.get("target") or {}).get("agent_name", "")).strip()
+                if name:
+                    targets.add(name)
+            except (OSError, json.JSONDecodeError, AttributeError):
+                continue
+    return targets
+
+
+def _emit_repair_requests(patrol_summary: Dict[str, Any], output_dir: Path,
+                          handoff_cfg: Optional[Dict[str, Any]] = None,
+                          cases_path: Optional[Path] = None) -> Dict[str, int]:
+    """巡检异常 → 病单：DEGRADED/DOWN 直接投递到 Clinic inbox。
+
+    - 只处理 DEGRADED / DOWN；UNKNOWN 视为证据不足，不送诊；
+    - 排除巡检自身与 Clinic 自身，避免自诊循环；
+    - 同一天同一 Agent 已有病单（inbox/processed/request_queue）则不重复发送。
+    """
+    cfg = handoff_cfg or {}
+    stats = {"emitted": 0, "skipped_existing": 0, "skipped_self": 0,
+             "skipped_not_abnormal": 0}
+    if not cfg.get("enabled", True):
+        return stats
+
+    verdicts = {str(v).upper() for v in (cfg.get("verdicts") or ["DEGRADED", "DOWN"])}
+    excluded = set(cfg.get("exclude_agents") or []) | {
+        "AKO_cluster_guardian_agent", "AKO_clinic_agent",
+    }
+    date_str = datetime.now().strftime("%Y%m%d")
+    existing = _open_clinic_targets(date_str)
+    now_beijing = datetime.now(timezone(timedelta(hours=8)))
+    seq = _next_clinic_request_seq(date_str, output_dir)
+    requests: List[Dict[str, Any]] = []
+
+    for health in patrol_summary.get("healths", []) or []:
+        agent_id = str(health.get("agent_id", "")).strip()
+        verdict = str(health.get("verdict", "")).upper()
+        if not agent_id or verdict not in verdicts:
+            stats["skipped_not_abnormal"] += 1
+            continue
+        if agent_id in excluded:
+            stats["skipped_self"] += 1
+            continue
+        if agent_id in existing:
+            stats["skipped_existing"] += 1
+            continue
+
+        failed = [
+            f"{check.get('check')}:{check.get('status')}"
+            + (f"({check.get('detail')})" if check.get("detail") else "")
+            for check in (health.get("checks") or [])
+            if str(check.get("status")) in ("fail", "error")
+        ]
+        reason = f"巡检{verdict}: " + ("；".join(failed) if failed else "探针异常")
+        requests.append({
+            "request_id": _generate_request_id(date_str, seq),
+            "request_type": "repair_request",
+            "trigger_source": "AKO_cluster_guardian_agent",
+            "trigger_reason": reason[:100],
+            "target": {
+                "agent_name": agent_id,
+                "scan_scope": "focused",
+                "priority": "high" if verdict == "DOWN" else "normal",
+            },
+            "evidence": {
+                "patrol_id": patrol_summary.get("patrol_id"),
+                "verdict": verdict,
+                "registry_status": health.get("registry_status"),
+                "checked_at": health.get("checked_at"),
+                "checks": health.get("checks", []),
+            },
+            "requested_at": now_beijing.isoformat(),
+        })
+        existing.add(agent_id)
+        seq += 1
+
+    if requests:
+        _write_output(requests, output_dir)
+        stats["emitted"] = len(requests)
+        cases = _load_repair_cases(cases_path)
+        for item in requests:
+            agent = item["target"]["agent_name"]
+            cases[agent] = {
+                "agent_id": agent,
+                "req_id": item["request_id"],
+                "opened_at": item["requested_at"],
+                "opened_patrol": patrol_summary.get("patrol_id"),
+                "opened_verdict": item["evidence"]["verdict"],
+                "state": "open",
+                "last_verdict": item["evidence"]["verdict"],
+                "last_seen_at": item["requested_at"],
+            }
+        _save_repair_cases(cases, cases_path)
+    return stats
+
+
+def _load_repair_cases(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    target = Path(path) if path else REPAIR_CASES_PATH
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_repair_cases(cases: Dict[str, Dict[str, Any]],
+                       path: Optional[Path] = None) -> None:
+    target = Path(path) if path else REPAIR_CASES_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
+
+
+def _post_registry_health(agent_id: str, patrol_id: str,
+                          status: str = "healthy") -> bool:
+    """把复测结果回写注册中心；失败时由下一次巡检重试。"""
+    try:
+        import requests
+        response = requests.post(
+            REGISTRY_HEALTH_URL.format(agent_id=agent_id),
+            json={
+                "diagnosis_id": datetime.now().strftime("%Y-%m-%d"),
+                "diagnosis_ref": f"guardian:{patrol_id}",
+                "health_status": status,
+            },
+            timeout=5,
+        )
+        return response.status_code == 200
+    except Exception:  # noqa: BLE001 - 回写失败不得阻断巡检
+        return False
+
+
+def _close_recovered_cases(patrol_summary: Dict[str, Any],
+                           path: Optional[Path] = None) -> Dict[str, int]:
+    """巡检复测 HEALTHY 的开放病例 → 结案并回写 healthy。"""
+    cases = _load_repair_cases(path)
+    stats = {"closed": 0, "still_open": 0}
+    patrol_id = str(patrol_summary.get("patrol_id") or "")
+    now_iso = datetime.now(timezone(timedelta(hours=8))).isoformat()
+    changed = False
+    for health in patrol_summary.get("healths", []) or []:
+        agent = str(health.get("agent_id", "")).strip()
+        case = cases.get(agent)
+        if not case or case.get("state") not in ("open", "recovery_pending"):
+            continue
+        verdict = str(health.get("verdict", "")).upper()
+        if verdict == "HEALTHY":
+            delivered = _post_registry_health(agent, patrol_id)
+            case.update({
+                "state": "recovery_pending" if not delivered else "resolved",
+                "resolved_at": now_iso,
+                "resolved_patrol": patrol_id,
+                "recovery_verified": delivered,
+            })
+            if delivered:
+                stats["closed"] += 1
+            else:
+                stats["still_open"] += 1
+        else:
+            case["last_verdict"] = verdict
+            case["last_seen_at"] = now_iso
+            stats["still_open"] += 1
+        changed = True
+    if changed:
+        _save_repair_cases(cases, path)
+    return stats
 
 
 def _load_agents_from_registry() -> List[Dict]:
@@ -632,6 +852,12 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     from src.core.patrol import is_patrol_due, load_active_duty_config, run_patrol
     active_cfg = load_active_duty_config(Path(active_duty_config) if active_duty_config else None)
     patrol_cfg = active_cfg.get("patrol", {}) or {}
+
+    # ── WO-Watcher 外挂心跳探针（WO-OPS-20261019-024：每 60s，先告警后拉起）──
+    from src.core.watcher_probe import WatcherProbe
+    watcher_probe = WatcherProbe(SOURCE_DIR, active_cfg,
+                                 audit=AuditLog(output_dir / "audit"))
+    last_watcher_probe_at = 0.0
     patrol_time = str(patrol_cfg.get("schedule_time", "05:30"))
     patrol_weekday = patrol_cfg.get("schedule_weekday")
     interval_override = max(0, int(patrol_interval_seconds))
@@ -689,18 +915,43 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
                 print(f"[Guardian] 主动值守巡检触发 at {timestamp}")
                 p_summary = run_patrol(SOURCE_DIR, active_cfg,
                                        dry_run=True if dry_run else None)
+                if dry_run:
+                    recovery_stats = {"closed": 0, "skipped_dry_run": True}
+                    handoff_stats = {"emitted": 0, "skipped_dry_run": True}
+                else:
+                    recovery_stats = _close_recovered_cases(p_summary)
+                    handoff_stats = _emit_repair_requests(
+                        p_summary, output_dir, active_cfg.get("clinic_handoff"))
+                p_summary["clinic_recovery"] = recovery_stats
+                p_summary["clinic_handoff"] = handoff_stats
                 last_patrol_at = time.monotonic()
                 if interval_override <= 0:
                     _mark_run_today("active_duty_patrol", today_str)
                 print(f"[Guardian] 值守巡检完成: {p_summary.get('verdict_counts')} "
-                      f"告警{len(p_summary.get('alerts', []))} 通道={p_summary.get('mail_channel')}")
+                      f"告警{len(p_summary.get('alerts', []))} "
+                      f"送诊{handoff_stats.get('emitted', 0)} "
+                      f"结案{recovery_stats.get('closed', 0)} 通道={p_summary.get('mail_channel')}")
                 if hb is not None:
                     hb.report_task(
                         task_id=f"active_duty_{today_str}",
                         status="completed",
                         meta={"patrol_id": p_summary.get("patrol_id"),
-                              "verdict_counts": p_summary.get("verdict_counts")},
+                              "verdict_counts": p_summary.get("verdict_counts"),
+                              "clinic_handoff": handoff_stats},
                     )
+
+            # 1c. WO-Watcher 外挂心跳探针（WO-OPS-20261019-024，每 60s）
+            watcher_now = time.monotonic()
+            if (watcher_probe.enabled
+                    and watcher_now - last_watcher_probe_at >= watcher_probe.interval_seconds):
+                last_watcher_probe_at = watcher_now
+                try:
+                    wp_result = watcher_probe.run_once()
+                    if wp_result.get("action") not in ("none", "disabled"):
+                        print(f"[Guardian] WO-Watcher 探针: verdict={wp_result.get('verdict')} "
+                              f"action={wp_result.get('action')}")
+                except Exception as e:
+                    print(f"[Guardian] WO-Watcher 探针异常: {type(e).__name__}: {e}")
 
             # 2. 检查 Hub 指令（IPC 管道）
             cmd = _read_command()
@@ -846,8 +1097,10 @@ def daemon_loop(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
 
 def main():
     parser = argparse.ArgumentParser(description="AKO_cluster_guardian_agent 守护进程")
-    parser.add_argument("--mode", default="daemon", choices=["daemon", "once", "patrol"],
-                        help="运行模式: daemon (守护进程) / once (单次巡检) / patrol (单次主动值守巡检)")
+    parser.add_argument("--mode", default="daemon",
+                        choices=["daemon", "once", "patrol", "watcher-probe"],
+                        help="运行模式: daemon (守护进程) / once (单次巡检) / "
+                             "patrol (单次主动值守巡检) / watcher-probe (WO-Watcher 心跳探针单次)")
     parser.add_argument("--parent", default="ako_hub",
                         help="父进程名称")
     parser.add_argument("--action", default="inspect",
@@ -866,6 +1119,8 @@ def main():
                         help="单实例锁只读诊断（§6.7）：空闲/本进程持有 exit 0，被他人持有 exit 3")
     parser.add_argument("--json", action="store_true",
                         help="配合 --check-lock：以 JSON 输出预检结果")
+    parser.add_argument("--watcher-probe-drill", action="store_true",
+                        help="配合 --mode watcher-probe：只记录拉起命令，不执行 schtasks（演练用）")
     args = parser.parse_args()
 
     if args.check_lock:
@@ -882,6 +1137,23 @@ def main():
         from src.core.patrol import load_active_duty_config, run_patrol
         cfg = load_active_duty_config(Path(args.active_duty_config) if args.active_duty_config else None)
         result = run_patrol(SOURCE_DIR, cfg, dry_run=True if args.dry_run else None)
+        if args.dry_run:
+            # 演练只验证探活与告警口径，不生成病单（避免真实 LLM 费用与案件）
+            recovery_stats = {"closed": 0, "skipped_dry_run": True}
+            result["clinic_handoff"] = {"emitted": 0, "skipped_dry_run": True}
+        else:
+            recovery_stats = _close_recovered_cases(result)
+            result["clinic_handoff"] = _emit_repair_requests(
+                result, SOURCE_DIR / "output", cfg.get("clinic_handoff"))
+        result["clinic_recovery"] = recovery_stats
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.mode == "watcher-probe":
+        from src.core.patrol import load_active_duty_config
+        from src.core.watcher_probe import WatcherProbe, recording_pull_runner
+        cfg = load_active_duty_config(Path(args.active_duty_config) if args.active_duty_config else None)
+        runner = recording_pull_runner if args.watcher_probe_drill else None
+        probe = WatcherProbe(SOURCE_DIR, cfg, pull_runner=runner)
+        result = probe.run_once()
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         sys.exit(daemon_loop(parent_name=args.parent,

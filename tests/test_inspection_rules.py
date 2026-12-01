@@ -206,3 +206,26 @@ class TestInspectionRules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSelftestExclusion(unittest.TestCase):
+    """2026-12-01: 自测单不计入正式诊断队列统计。"""
+
+    def test_real_diagnosis_files_excludes_selftest(self) -> None:
+        import json
+        import shutil
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="guardian_selftest_"))
+        original = main.CLINIC_DIAGNOSIS_QUEUE_DIR
+        try:
+            (d / "DS-20261201-901.json").write_text(
+                json.dumps({"diagnosis_id": "DS-20261201-901"}), encoding="utf-8")
+            (d / "DS-20261201-902.json").write_text(
+                json.dumps({"diagnosis_id": "DS-20261201-902", "is_selftest": True}),
+                encoding="utf-8")
+            main.CLINIC_DIAGNOSIS_QUEUE_DIR = d
+            names = {p.name for p in main._real_diagnosis_files()}
+            self.assertEqual(names, {"DS-20261201-901.json"})
+        finally:
+            main.CLINIC_DIAGNOSIS_QUEUE_DIR = original
+            shutil.rmtree(d, ignore_errors=True)
