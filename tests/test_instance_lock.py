@@ -510,10 +510,40 @@ class TestTtlAndTakeover(LockTestBase):
         self.assertTrue(any("无新鲜度数据" in line for line in out), out)
         self.assertEqual(self.payload()["pid"], 424242)
 
-    def test_negative_age_refused_with_reboot_note(self):
-        """mono 值大于当前值（主机重启/时钟纪元复位）→ 保守拒接管并提示人工确认。"""
-        self.write_lock(foreign_payload(mono_ts=self.clock[0]))
+    def test_negative_mono_age_stale_wall_auto_takeover(self):
+        """WO-OPS-20261025-001 事故场景：mono 纪元复位（mono_ts 在未来）但 wall 时间戳
+        陈旧（>ttl）→ 以 wall 年龄判定过期，自动接管（不再永久拒接管）。"""
+        stale_wall = now_iso(time.time() - 2 * 86400)          # 2 天前
+        payload = foreign_payload(mono_ts=self.clock[0] + 5000)  # mono 在未来 = 纪元复位
+        payload["wall_ts"] = stale_wall
+        self.write_lock(payload)
+        self.write_instance(self.fresh_record(424242, self.clock[0] + 5000,
+                                              last_beat_wall=stale_wall))
+        lock = self.make_lock()
+        self.assertEqual(lock.acquire().exit_code, EXIT_OK)
+        self.assertEqual([e for e in self.events() if e["type"] == EVENT_TAKEOVER][0]
+                         ["payload"]["reason"], "ttl_expired")
+        lock.release()
+
+    def test_negative_mono_age_fresh_wall_refused_normally(self):
+        """mono 纪元复位但 wall 心跳确实新鲜（≤ttl）→ 仍按 dead_but_fresh 拒接管，
+        且年龄已转为正值，不再出现『主机重启』提示。"""
+        self.write_lock(foreign_payload(mono_ts=self.clock[0] + 5000))
         self.write_instance(self.fresh_record(424242, self.clock[0] + 5000))
+        out = []
+        lock = self.make_lock(out=out.append)
+        self.assertEqual(lock.acquire().exit_code, EXIT_REFUSED)
+        self.assertTrue(any("dead_but_fresh" in line for line in out), out)
+        self.assertFalse(any("主机重启" in line for line in out), out)
+        self.assertEqual(self.payload()["pid"], 424242)         # 未接管
+
+    def test_negative_age_no_wall_data_keeps_reboot_note(self):
+        """mono 纪元复位且完全无 wall 数据 → 维持负年龄保守拒接管 + 提示人工确认。"""
+        payload = foreign_payload(mono_ts=self.clock[0] + 5000)
+        payload.pop("wall_ts")
+        self.write_lock(payload)
+        self.write_instance(self.fresh_record(424242, self.clock[0] + 5000,
+                                              last_beat_wall=""))
         out = []
         lock = self.make_lock(out=out.append)
         self.assertEqual(lock.acquire().exit_code, EXIT_REFUSED)

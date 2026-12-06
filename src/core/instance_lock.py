@@ -1016,7 +1016,12 @@ class InstanceLock:
     # ── §6.5 新鲜度 / §6.8 dump / §6.9 备份 / 接管 ────────────────
 
     def incumbent_age(self, payload: Optional[Dict[str, Any]] = None) -> Optional[float]:
-        """§6.5 新鲜度（秒）= now_mono - last_beat_mono；实例记录优先，锁内 mono_ts 兜底。"""
+        """§6.5 新鲜度（秒）= now_mono - last_beat_mono；实例记录优先，锁内 mono_ts 兜底。
+
+        WO-OPS-20261025-001：mono 年龄为负（mono 值大于当前值 = 主机重启/时钟纪元复位）
+        时，单调时钟已不可信 → 改用 wall 时钟年龄兜底（实例记录 last_beat_wall 优先，
+        退锁内 wall_ts）。wall 年龄取不到时维持原返回（None → 保守拒接管语义不变）。
+        """
         target = payload
         if target is None:
             target = self.read_lock_once()[0] or {}
@@ -1032,7 +1037,26 @@ class InstanceLock:
                 beat = float(value)
         if beat is None:
             return None
-        return float(self._clock_mono()) - beat
+        age = float(self._clock_mono()) - beat
+        if age >= 0:
+            return age
+        # ── mono 纪元复位兜底（WO-OPS-20261025-001）───────────────
+        wall_text: Optional[str] = None
+        if isinstance(record, dict) and record.get("pid") in (None, target.get("pid")):
+            value = record.get("last_beat_wall")
+            if isinstance(value, str) and value.strip():
+                wall_text = value
+        if wall_text is None:
+            value = target.get("wall_ts")
+            if isinstance(value, str) and value.strip():
+                wall_text = value
+        if wall_text is None:
+            return age                      # 无 wall 数据 → 维持负年龄（保守拒接管）
+        beat_wall = parse_iso(wall_text)
+        if beat_wall is None:
+            return age
+        wall_age = float(self._clock_wall()) - beat_wall
+        return wall_age if wall_age >= 0 else age
 
     def dump_incumbent(self, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """§6.8 dump：prev_pid/host/alive/version/start_time/last_beat 距今秒数/锁文件距今秒数。"""

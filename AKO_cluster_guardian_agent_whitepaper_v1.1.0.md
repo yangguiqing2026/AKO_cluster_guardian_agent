@@ -260,7 +260,7 @@ AKO_cluster_guardian_agent/
 |------|----------|
 | **AKO_hub** | Guardian 的 ALERT 通过 AKO_hub 路由到桌面弹窗 + 邮件 + review_queue；REQ 通过 AKO_hub 转发到 Clinic inbox |
 | **AKO_registry_agent** | Guardian 只读 `registry_db/agents/` 目录，不写 |
-| **AKO_clinic_agent** | Guardian 只写 `inbox/REQ-*.json`，不读诊断书；挂牌抽查只查文件名和元数据 |
+| **AKO_clinic_agent** | Guardian 只写 `interface/inbox/REQ-*.json`，不读诊断书；挂牌抽查只查文件名和元数据 |
 | **AKO_netwatch_agent** | 复用其邮件告警通道和日志格式，不重复造轮子 |
 | **Obsidian** | ALERT 挂载为 Tasks 插件待办，支持截止日期和优先级管理 |
 

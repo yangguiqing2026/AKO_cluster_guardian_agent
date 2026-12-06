@@ -4,7 +4,7 @@ description: AKO_cluster_guardian_agent部署前自检清单
 author: AKO_studio
 date: 2026-08-14
 version: v1.1.0
-tags: [AKO, deployment, checklist]
+tags: [project, deploy, template]
 ---
 
 # AKO_cluster_guardian_agent 部署前自检清单

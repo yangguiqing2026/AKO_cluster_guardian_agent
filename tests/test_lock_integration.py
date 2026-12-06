@@ -37,6 +37,15 @@ def read_jsonl(path: Path):
             if line.strip()]
 
 
+def card_version():
+    """从 AKO_agent_card.yaml 读版本号（去 v 前缀），避免与版本卡漂移。"""
+    card = REPO / "AKO_agent_card.yaml"
+    for line in card.read_text(encoding="utf-8").splitlines():
+        if line.strip().startswith("version:"):
+            return line.split(":", 1)[1].strip().strip('"').strip("'").lstrip("v")
+    raise AssertionError("AKO_agent_card.yaml 缺 version 字段")
+
+
 class TestLockIntegration(unittest.TestCase):
     """§10 三场景：真实子进程 + 隔离工作区（不动仓库 output、不动现网 registry）。"""
 
@@ -339,7 +348,7 @@ class TestLockIntegration(unittest.TestCase):
         self.assertIsInstance(held["pid"], int)                # daemon 自身持锁
         record = json.loads(self.instance_path.read_text(encoding="utf-8"))
         self.assertEqual(record["pid"], held["pid"])
-        self.assertEqual(held["version"], "1.1.0")             # 版本取自 AKO_agent_card.yaml
+        self.assertEqual(held["version"], card_version())       # 版本取自 AKO_agent_card.yaml
 
         second = self.spawn_main_daemon(cfg_path)
         rc, res, out, err = self.probe_result(second, timeout=120)

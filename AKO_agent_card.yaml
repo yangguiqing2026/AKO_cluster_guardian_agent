@@ -1,7 +1,7 @@
 level: B
 name: AKO Cluster Guardian Agent（集群纪委）
 name_zh: 阿格集群守护Agent
-version: v1.1.0
+version: v1.1.1
 author: AKO_studio
 category:
 - infrastructure
