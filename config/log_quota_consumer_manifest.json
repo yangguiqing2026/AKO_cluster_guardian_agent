@@ -1,0 +1,301 @@
+{
+  "wo": "WO-OPS-20261017-006",
+  "generated_at": "2026-10-17T13:05:00+08:00",
+  "agents_root": "D:\\AKO",
+  "shared_module": "D:\\AKO\\AKO_shared\\ako_log_quota.py",
+  "state_file": "D:\\AKO\\AKO_cluster_guardian_agent\\output\\state\\log_quota_state.json",
+  "targets": [
+    {
+      "path": "AKO_qc_agent/src/core/main.py",
+      "agent_id": "AKO_qc_agent"
+    },
+    {
+      "path": "AKO_qc_agent/ako_qc_agent.py",
+      "agent_id": "AKO_qc_agent"
+    },
+    {
+      "path": "AKO_qc_agent/ako_qc_inbound_agent.py",
+      "agent_id": "AKO_qc_agent"
+    },
+    {
+      "path": "AKO_registry_agent/src/core/main.py",
+      "agent_id": "AKO_registry_agent"
+    },
+    {
+      "path": "AKO_audit_agent/src/main.py",
+      "agent_id": "AKO_audit_agent"
+    },
+    {
+      "path": "AKO_audit_agent/src/register.py",
+      "agent_id": "AKO_audit_agent"
+    },
+    {
+      "path": "AKO_law_agent/AKO_law_agent_core.py",
+      "agent_id": "AKO_law_agent"
+    },
+    {
+      "path": "AKO_guardian_agent/app.py",
+      "agent_id": "AKO_guardian_agent"
+    },
+    {
+      "path": "AKO_monitor_agent/main.py",
+      "agent_id": "AKO_monitor_agent"
+    },
+    {
+      "path": "AKO_quote_agent/app.py",
+      "agent_id": "AKO_quote_agent"
+    },
+    {
+      "path": "AKO_quote_agent/src/core/main.py",
+      "agent_id": "AKO_quote_agent"
+    },
+    {
+      "path": "AKO_quote_agent/ako_quote_agent/logger.py",
+      "agent_id": "AKO_quote_agent"
+    },
+    {
+      "path": "AKO_hub/app.py",
+      "agent_id": "AKO_hub"
+    },
+    {
+      "path": "AKO_hub/src/core/main.py",
+      "agent_id": "AKO_hub"
+    },
+    {
+      "path": "AKO_hub/core/pending_worker.py",
+      "agent_id": "AKO_hub"
+    },
+    {
+      "path": "AKO_hub_intake_agent/ako_intake/utils/logging.py",
+      "agent_id": "AKO_hub_intake_agent"
+    },
+    {
+      "path": "AKO_kb_agent/oak/utils/logging.py",
+      "agent_id": "AKO_kb_agent"
+    },
+    {
+      "path": "AKO_architect_agent/app.py",
+      "agent_id": "AKO_architect_agent"
+    },
+    {
+      "path": "AKO_architect_agent/logging_config.py",
+      "agent_id": "AKO_architect_agent"
+    },
+    {
+      "path": "AKO_architect_agent/src/core/main.py",
+      "agent_id": "AKO_architect_agent"
+    },
+    {
+      "path": "AKO_art_agent/app.py",
+      "agent_id": "AKO_art_agent"
+    },
+    {
+      "path": "AKO_art_agent/src/core/main.py",
+      "agent_id": "AKO_art_agent"
+    },
+    {
+      "path": "AKO_business_agent/src/core/main.py",
+      "agent_id": "AKO_business_agent"
+    },
+    {
+      "path": "AKO_chart_agent/app.py",
+      "agent_id": "AKO_chart_agent"
+    },
+    {
+      "path": "AKO_chart_agent/src/core/main.py",
+      "agent_id": "AKO_chart_agent"
+    },
+    {
+      "path": "AKO_client_profile_agent/src/core/main.py",
+      "agent_id": "AKO_client_profile_agent"
+    },
+    {
+      "path": "AKO_client_profile_agent/AKO_client_profile_agent/app.py",
+      "agent_id": "AKO_client_profile_agent"
+    },
+    {
+      "path": "AKO_client_profile_agent/AKO_client_profile_agent/src/core/main.py",
+      "agent_id": "AKO_client_profile_agent"
+    },
+    {
+      "path": "AKO_clinic_agent/app.py",
+      "agent_id": "AKO_clinic_agent"
+    },
+    {
+      "path": "AKO_clinic_agent/src/core/main.py",
+      "agent_id": "AKO_clinic_agent"
+    },
+    {
+      "path": "AKO_config_audit_agent/app.py",
+      "agent_id": "AKO_config_audit_agent"
+    },
+    {
+      "path": "AKO_config_audit_agent/src/core/main.py",
+      "agent_id": "AKO_config_audit_agent"
+    },
+    {
+      "path": "AKO_dependency_map_agent/app.py",
+      "agent_id": "AKO_dependency_map_agent"
+    },
+    {
+      "path": "AKO_devil_agent/app.py",
+      "agent_id": "AKO_devil_agent"
+    },
+    {
+      "path": "AKO_devil_agent/src/core/main.py",
+      "agent_id": "AKO_devil_agent"
+    },
+    {
+      "path": "AKO_drawing_inspector_agent/app.py",
+      "agent_id": "AKO_drawing_inspector_agent"
+    },
+    {
+      "path": "AKO_drawing_inspector_agent/main.py",
+      "agent_id": "AKO_drawing_inspector_agent"
+    },
+    {
+      "path": "AKO_drawing_inspector_agent/cli/cli.py",
+      "agent_id": "AKO_drawing_inspector_agent"
+    },
+    {
+      "path": "AKO_drawing_inspector_agent/src/core/main.py",
+      "agent_id": "AKO_drawing_inspector_agent"
+    },
+    {
+      "path": "AKO_evolution_agent/src/core/main.py",
+      "agent_id": "AKO_evolution_agent"
+    },
+    {
+      "path": "AKO_git_push_agent/src/core/main.py",
+      "agent_id": "AKO_git_push_agent"
+    },
+    {
+      "path": "AKO_image_analyzer_agent/app.py",
+      "agent_id": "AKO_image_analyzer_agent"
+    },
+    {
+      "path": "AKO_image_analyzer_agent/cli/cli.py",
+      "agent_id": "AKO_image_analyzer_agent"
+    },
+    {
+      "path": "AKO_image_analyzer_agent/src/core/main.py",
+      "agent_id": "AKO_image_analyzer_agent"
+    },
+    {
+      "path": "AKO_layout_agent/app.py",
+      "agent_id": "AKO_layout_agent"
+    },
+    {
+      "path": "AKO_layout_agent/src/core/main.py",
+      "agent_id": "AKO_layout_agent"
+    },
+    {
+      "path": "AKO_media_agent/app.py",
+      "agent_id": "AKO_media_agent"
+    },
+    {
+      "path": "AKO_media_agent/src/main.py",
+      "agent_id": "AKO_media_agent"
+    },
+    {
+      "path": "AKO_media_agent/src/core/main.py",
+      "agent_id": "AKO_media_agent"
+    },
+    {
+      "path": "AKO_netwatch_agent/app.py",
+      "agent_id": "AKO_netwatch_agent"
+    },
+    {
+      "path": "AKO_netwatch_agent/logger.py",
+      "agent_id": "AKO_netwatch_agent"
+    },
+    {
+      "path": "AKO_netwatch_agent/src/core/main.py",
+      "agent_id": "AKO_netwatch_agent"
+    },
+    {
+      "path": "AKO_pack_agent/app.py",
+      "agent_id": "AKO_pack_agent"
+    },
+    {
+      "path": "AKO_pack_agent/src/core/main.py",
+      "agent_id": "AKO_pack_agent"
+    },
+    {
+      "path": "AKO_pack_agent/src/python/utils/logger.py",
+      "agent_id": "AKO_pack_agent"
+    },
+    {
+      "path": "AKO_pipeline_agent/app.py",
+      "agent_id": "AKO_pipeline_agent"
+    },
+    {
+      "path": "AKO_pipeline_agent/__main__.py",
+      "agent_id": "AKO_pipeline_agent"
+    },
+    {
+      "path": "AKO_pipeline_agent/src/core/main.py",
+      "agent_id": "AKO_pipeline_agent"
+    },
+    {
+      "path": "AKO_pipeline_agent/core/auto_runner.py",
+      "agent_id": "AKO_pipeline_agent"
+    },
+    {
+      "path": "AKO_standard_agent/app.py",
+      "agent_id": "AKO_standard_agent"
+    },
+    {
+      "path": "AKO_standard_agent/src/core/main.py",
+      "agent_id": "AKO_standard_agent"
+    },
+    {
+      "path": "AKO_web_consult_agent/app.py",
+      "agent_id": "AKO_web_consult_agent"
+    },
+    {
+      "path": "AKO_web_consult_agent/src/core/main.py",
+      "agent_id": "AKO_web_consult_agent"
+    },
+    {
+      "path": "AKO_writer_agent/app.py",
+      "agent_id": "AKO_writer_agent"
+    },
+    {
+      "path": "AKO_writer_agent/src/core/main.py",
+      "agent_id": "AKO_writer_agent"
+    }
+  ],
+  "exceptions": [
+    {
+      "agent_id": "AKO_identity_service",
+      "path": "AKO_identity_service/app.py",
+      "reason": "无标准 logging 初始化（FastAPI/uvicorn，日志走 stdout）"
+    },
+    {
+      "agent_id": "AKO_knowledge",
+      "path": "AKO_knowledge/knowledge_service.py",
+      "reason": "无标准 logging 初始化（FastAPI/uvicorn，print）"
+    },
+    {
+      "agent_id": "AKO_web_consult_agent",
+      "path": "AKO_web_consult_agent/src/main.py",
+      "reason": "uvicorn 装配入口无 logging 初始化；qa-*.jsonl 为业务日志，不纳入标准 logger 降级"
+    },
+    {
+      "agent_id": "AKO_law_agent",
+      "path": "AKO_law_agent/src/services/audit_logger.py",
+      "reason": "audit/*.ndjson 为审计留痕（合规证据），禁止降级抑制"
+    },
+    {
+      "agent_id": "AKO_cluster_guardian_agent",
+      "path": "AKO_cluster_guardian_agent/main.py",
+      "reason": "《日志约定》第十章既有例外：行政输出走 output/audit 与 output/patrol"
+    },
+    {
+      "agent_id": "AKO_client_profile_agent",
+      "path": "AKO_client_profile_agent/app.py",
+      "reason": "CLI 包装入口，无 logging 初始化；其 src/core/main.py 已接线"
+    }
+  ]
+}

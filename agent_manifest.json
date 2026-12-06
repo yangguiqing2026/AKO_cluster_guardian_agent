@@ -34,7 +34,7 @@
     },
     "output_channels": {
       "scan_request": {
-        "target": "AKO_clinic_agent/inbox/",
+        "target": "AKO_clinic_agent/interface/inbox/",
         "format": "REQ-YYYYMMDD-NNN.json",
         "via": "AKO_hub file_bus 转发"
       },

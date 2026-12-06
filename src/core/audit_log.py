@@ -27,6 +27,10 @@ AUDIT_ACTIONS = (
     "workorder_received",
     # 看板漏登巡检（WO-LEG-20261019-001-S1 T3 / INS-013）
     "board_leak_detected", "board_leak_alert", "board_leak_probe_error",
+    # WO-Watcher 外挂心跳探针（WO-OPS-20261019-024）
+    "watcher_probe_failed", "watcher_probe_alert", "watcher_probe_awaiting_approval",
+    "watcher_probe_pull", "watcher_probe_pull_blocked", "watcher_probe_recover",
+    "watcher_probe_error",
 )
 
 
