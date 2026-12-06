@@ -602,15 +602,74 @@ class RegistryStore:
                 pass
             return False
 
+    # 事件流跨进程互斥（§6.4）：旁车锁文件 + O_CREAT|O_EXCL 自旋，
+    # 与 §5 单实例锁仲裁同一手段（不引入第二套锁机制）。Windows 上多进程
+    # 并发 append 同一 jsonl 会偶发丢行（lock_collision 3→2 的 flaky 根因）：
+    # stdout 打了 3 条 COLLISION、事件文件只落 2 条，故追加前须排他。
+    _APPEND_LOCK_TIMEOUT_S = 5.0
+    _APPEND_LOCK_STALE_S = 30.0
+
+    @classmethod
+    def _acquire_append_lock(cls, path: Path):
+        """O_CREAT|O_EXCL 抢旁车锁；超时强拆 stale 锁，返回锁路径。失败返回 None。"""
+        lock = path.with_name(path.name + ".append.lock")
+        deadline = time.monotonic() + cls._APPEND_LOCK_TIMEOUT_S
+        while True:
+            try:
+                fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                os.write(fd, str(os.getpid()).encode("ascii"))
+                os.close(fd)
+                return lock
+            except FileExistsError:
+                try:
+                    age = time.time() - lock.stat().st_mtime
+                except OSError:
+                    age = 0.0
+                if age > cls._APPEND_LOCK_STALE_S:   # 持锁进程崩了 → 强拆
+                    try:
+                        lock.unlink()
+                    except OSError:
+                        pass
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.005)
+            except OSError:
+                return None
+
     @staticmethod
-    def _append_line(path: Path, line: str) -> bool:
+    def _release_append_lock(lock) -> None:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+    @classmethod
+    def _append_line(cls, path: Path, line: str) -> bool:
+        """追加一行事件：旁车锁排他 → O_APPEND + 单次 write → 释放锁。"""
+        data = (line.rstrip("\n") + "\n").encode("utf-8")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(line.rstrip("\n") + "\n")
-            return True
+            lock = cls._acquire_append_lock(path)
+            if lock is None:
+                # 锁机制自身故障不阻断审计事件：退化为无锁追加（极小概率竞态，
+                # 但保证不因锁卡死而丢整条事件）。
+                return cls._append_line_unlocked(path, data)
+            try:
+                return cls._append_line_unlocked(path, data)
+            finally:
+                cls._release_append_lock(lock)
         except OSError:
             return False
+
+    @staticmethod
+    def _append_line_unlocked(path: Path, data: bytes) -> bool:
+        fd = None
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            return os.write(fd, data) == len(data)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _read_fallback_lines(self) -> List[str]:
         try:

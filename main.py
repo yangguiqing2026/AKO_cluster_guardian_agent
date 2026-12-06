@@ -815,6 +815,29 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     验收演练可经 patrol_interval_seconds 临时调为分钟级。
     """
     from src.core.instance_lock import EXIT_LOCK_FAILURE, EXIT_OK
+
+    running = True
+
+    # 信号处理：优雅退出。须在获锁后、任何慢初始化之前注册——
+    # 否则启动窗口内收到 SIGTERM/SIGINT/CTRL_BREAK 会按默认处置直接终止，
+    # 锁与实例记录来不及双清，留下孤儿锁（集成测试按「锁就绪」即刻投递信号会命中）。
+    def _shutdown(signum, frame):
+        nonlocal running
+        print(f"[Guardian] 收到信号 {signum}，正在退出...")
+        running = False
+
+    for _sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        _sig = getattr(signal, _sig_name, None)
+        if _sig is None:
+            continue
+        try:
+            signal.signal(_sig, _shutdown)
+        except (OSError, ValueError):   # 受限环境（非主线程等）
+            continue
+    # WO-006 §6.10：单实例锁退出保险（atexit + 信号链式：先跑上述停机开关，再执行双清）
+    if lock is not None:
+        lock.install_exit_cleanup()
+
     print(f"[Guardian] 守护进程启动 (parent={parent_name}, pid={os.getpid()})")
     # WO-OPS-20261018-016：启动即写一条含时刻/pid 的恢复记录，供停摆复盘与
     # 回执复算；由守护进程自身 stdout 落盘，避免人工补登与 stdout 文件位置竞态。
@@ -867,19 +890,6 @@ def _daemon_run(parent_name: str = "ako_hub", patrol_interval_seconds: int = 0,
     else:
         weekday_label = str(patrol_weekday).strip().lower() if patrol_weekday else "每天"
         print(f"[Guardian] 主动值守调度: {weekday_label} {patrol_time}")
-
-    running = True
-
-    # 信号处理：优雅退出
-    def _shutdown(signum, frame):
-        nonlocal running
-        print(f"[Guardian] 收到信号 {signum}，正在退出...")
-        running = False
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-    # WO-006 §6.10：单实例锁退出保险（atexit + 信号链式：先跑上述停机开关，再执行双清）
-    if lock is not None:
-        lock.install_exit_cleanup()
 
     exit_code = EXIT_OK
     while running:

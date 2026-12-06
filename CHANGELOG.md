@@ -2,6 +2,19 @@
 
 所有版本变更记录基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 规范。
 
+## [Unreleased] - 2026-12-06
+
+### Fixed
+- **启动窗口 SIGTERM 留孤儿锁**：`_daemon_run` 把信号处理与 `install_exit_cleanup()`
+  前置到获锁后、任何慢初始化之前。此前进程在获锁→注册 handler 之间收到 SIGTERM/
+  SIGINT 会按默认处置立即终止，锁与实例记录来不及双清，留下孤儿锁（集成测试按
+  「锁就绪」即刻投递信号会命中）。新增对 SIGBREAK 与受限环境（非主线程）的兜底。
+- **事件流多进程并发丢行**（lock_collision 3→2 flaky）：`RegistryStore._append_line`
+  改用旁车锁文件 + `O_CREAT|O_EXCL` 自旋（与 §5 单实例锁仲裁同一手段，不引入第二套
+  锁机制），写前排他、写后释放，带 5s 超时 / 30s stale 强拆。Windows 上多进程并发
+  append 同一 jsonl 曾偶发丢行：stdout 打了 3 条 COLLISION、事件文件只落 2 条。
+  该测试 20/20 连跑全过，全量 248 passed（此前 3 次里 1 挂）。
+
 ## [v1.1.1] - 2026-10-25
 
 ### Fixed
