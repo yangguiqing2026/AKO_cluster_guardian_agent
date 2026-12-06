@@ -38,3 +38,9 @@ output/patrol/
 
 # git 仓库恢复时的残留空壳备份
 .git_stub_orphan_20260730/
+
+# 收口 2026-12-06：运行时产物与测试临时目录（不入库）
+pytest-of-Administrator/
+output/guardian_run_*.json
+output/snapshots/
+qc_report.json

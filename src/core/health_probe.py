@@ -158,9 +158,13 @@ def check_process(pattern: str) -> Tuple[str, str]:
             continue
     if hits:
         return STATUS_PASS, f"命中进程 pid={hits}"
-    detail = "未发现匹配进程"
+    # 2026-12-06 修正：cwd 读取失败时已用 cmdline 兜底（见上方 combined）。
+    # 旧文案"（N 个进程工作目录不可读）"把"探测受限"写成"进程不存在"，
+    # 误导运维判 DOWN。判定语义保持不变（FAIL 仍 FAIL，避免漏报真下线），
+    # 仅中性化 detail，明确 cmdline 已兜底、受限仅作提示待人工核实。
+    detail = "cmdline 兜底匹配未命中进程"
     if denied:
-        detail += f"（{denied} 个进程工作目录不可读）"
+        detail += f"（探测受限：{denied} 个进程 cwd 不可读；已按 cmdline 判定，建议人工核实）"
     return STATUS_FAIL, detail
 
 
@@ -189,9 +193,27 @@ def check_http(url: str, timeout_seconds: float = 5.0) -> Tuple[str, str]:
         return STATUS_FAIL, f"请求失败（{e}）"
 
 
+# 占位文件：建库时落盘、永不更新，不得计入日志新鲜度判定。
+# 2026-12-06 修正：批次 patrol_20261206_090000_a3be 将 .gitkeep（mtime 2026-07-30）
+# 当作"最新日志"，算出 3084.8h 停更 → 误判 image_analyzer DOWN。
+_LOG_PLACEHOLDER_NAMES = frozenset({".gitkeep", ".gitempty", ".keep", "readme", "readme.md"})
+
+
+def _is_placeholder_log(path: Path) -> bool:
+    """是否占位文件（按文件名判定，大小写不敏感）。"""
+    return path.name.lower() in _LOG_PLACEHOLDER_NAMES or path.name.startswith(".")
+
+
 def check_log_freshness(agent_dir: Optional[Path], max_age_hours: float,
                         now: Optional[datetime] = None) -> Tuple[str, str]:
-    """日志新鲜度：logs/ 目录最新文件在 max_age_hours 内有更新。无 logs 目录 → skipped。"""
+    """日志新鲜度：logs/ 目录最新**实际日志**在 max_age_hours 内有更新。
+
+    2026-12-06 修正：
+      - 排除 .gitkeep 等占位/隐藏文件（占位文件永不更新，计入必然误报"停更"）。
+      - 目录为空或只剩占位文件 → skipped（该 Agent 可能将日志写在他处/按需拉起，
+        证据不足不判 fail），避免"logs 目录为空"被当作 DEGRADED/DOWN 证据。
+      - 仅当存在真实日志文件且确实超阈值 → fail。
+    """
     if agent_dir is None:
         return STATUS_SKIPPED, "未提供 Agent 目录"
     logs_dir = Path(agent_dir) / "logs"
@@ -201,14 +223,14 @@ def check_log_freshness(agent_dir: Optional[Path], max_age_hours: float,
     newest_name = ""
     for f in logs_dir.rglob("*"):
         try:
-            if f.is_file():
+            if f.is_file() and not _is_placeholder_log(f):
                 mt = f.stat().st_mtime
                 if mt > newest_mtime:
                     newest_mtime, newest_name = mt, f.name
         except OSError:
             continue
     if not newest_mtime:
-        return STATUS_FAIL, "logs 目录为空（无任何日志文件）"
+        return STATUS_SKIPPED, "logs 目录为空或仅占位文件（不计入新鲜度判定）"
     ref = now or now_beijing()
     age_hours = (ref.timestamp() - newest_mtime) / 3600.0
     if age_hours <= max_age_hours:
@@ -250,9 +272,19 @@ def default_checkers() -> Dict[str, Callable[[CheckSpec, Dict[str, Any]], Tuple[
 
 
 def decide_verdict(outcomes: List[CheckOutcome]) -> str:
-    """由探活结果推导总判定。"""
+    """由探活结果推导总判定。
+
+    2026-10-22：跨会话进程可能因 ACL 读不到 cmdline 而误判 process:fail；
+    若端口/HTTP 已通过，说明服务实际在线，降为 DEGRADED 而非 DOWN。
+    """
     fails = [c for c in outcomes if c.status == STATUS_FAIL]
+    passes = [c for c in outcomes if c.status == STATUS_PASS]
     if any(c.check_type in _STRONG_CHECK_TYPES for c in fails):
+        service_fail = [c for c in fails if c.check_type in ("port", "http")]
+        if service_fail:
+            return VERDICT_DOWN
+        if any(c.check_type in ("port", "http") for c in passes):
+            return VERDICT_DEGRADED
         return VERDICT_DOWN
     if fails:
         return VERDICT_DEGRADED
@@ -300,6 +332,13 @@ def probe_agent(agent: Dict[str, Any], spec_checks: List[Dict[str, Any]], agents
 def load_roster(registry_dir: Path, config: Dict[str, Any]) -> List[Dict[str, Any]]:
     """从 registry（只读）+ 配置附加目标构建探活名册。"""
     agents: List[Dict[str, Any]] = []
+    probes_cfg = config.get("probes", {}) or {}
+    include_statuses = probes_cfg.get("include_statuses")
+    exclude_lifecycle = set(probes_cfg.get("exclude_lifecycle_states", []) or [])
+    # 2026-12-06 修正：health.status=quarantine 的 Agent 由 Clinic 主动隔离，
+    # 并非意外下线。生产巡检名册应排除，避免误报 DOWN。
+    # 可用 probes.exclude_health_statuses 覆盖/扩展默认排除项。
+    exclude_health = set(probes_cfg.get("exclude_health_statuses", ["quarantine"]) or [])
     if registry_dir.is_dir():
         for agent_file in sorted(registry_dir.glob("*.json")):
             if agent_file.name.startswith("."):
@@ -308,19 +347,28 @@ def load_roster(registry_dir: Path, config: Dict[str, Any]) -> List[Dict[str, An
                 content = agent_file.read_text(encoding="utf-8-sig")  # 兼容 PowerShell BOM
                 data = json.loads(content)
                 if isinstance(data, dict) and data.get("agent_id"):
+                    if include_statuses is not None and data.get("status") not in include_statuses:
+                        continue
+                    if data.get("lifecycle_state") in exclude_lifecycle:
+                        continue
+                    health = data.get("health", {})
+                    health_status = str(health.get("status", "")) if isinstance(health, dict) else ""
+                    if health_status and health_status in exclude_health:
+                        continue
                     agents.append(data)
             except (json.JSONDecodeError, IOError):
                 continue
     seen = {a.get("agent_id") for a in agents}
-    extra = config.get("probes", {}).get("extra_agents", {}) or {}
-    for agent_id, meta in extra.items():
-        if agent_id in seen:
-            continue
-        agents.append({
-            "agent_id": agent_id,
-            "status": str(meta.get("registry_status", "sandbox")),
-            "quality_tier": str(meta.get("quality_tier", "sandbox")),
-        })
+    if probes_cfg.get("include_extra_agents", True):
+        extra = probes_cfg.get("extra_agents", {}) or {}
+        for agent_id, meta in extra.items():
+            if agent_id in seen:
+                continue
+            agents.append({
+                "agent_id": agent_id,
+                "status": str(meta.get("registry_status", "sandbox")),
+                "quality_tier": str(meta.get("quality_tier", "sandbox")),
+            })
     return agents
 
 

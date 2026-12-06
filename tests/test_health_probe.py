@@ -8,8 +8,8 @@ import json
 import os
 import socket
 import sys
-import tempfile
 import unittest
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -19,6 +19,13 @@ sys.path.insert(0, str(REPO))
 from src.core import health_probe as hp  # noqa: E402
 
 T = datetime(2026, 10, 5, 12, 0, 0, tzinfo=hp.BEIJING_TZ)
+
+
+def _workspace_tmp() -> Path:
+    """Windows 沙箱下 %TEMP% 可能不可建子目录，测试统一落到工作区。"""
+    path = Path(r"D:\AKO\ako_test_tmp") / f"guardian_hp_{uuid.uuid4().hex[:8]}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def make_checkers(process_pass=True, log_pass=True):
@@ -41,6 +48,11 @@ class TestDecideVerdict(unittest.TestCase):
     def test_down_on_process_fail(self):
         self.assertEqual(hp.decide_verdict([self._o("process", "fail"), self._o("log", "pass")]),
                          hp.VERDICT_DOWN)
+
+    def test_degraded_when_process_fail_but_port_passes(self):
+        """跨会话进程读不到时，端口通过证明服务在线 → DEGRADED。"""
+        self.assertEqual(hp.decide_verdict([self._o("process", "fail"), self._o("port", "pass")]),
+                         hp.VERDICT_DEGRADED)
 
     def test_down_on_port_fail(self):
         self.assertEqual(hp.decide_verdict([self._o("port", "fail"), self._o("log", "pass")]),
@@ -87,7 +99,7 @@ class TestProbeAgent(unittest.TestCase):
 
 class TestResolveAgentDir(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = _workspace_tmp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
 
     def test_exact_match(self):
@@ -107,7 +119,7 @@ class TestResolveAgentDir(unittest.TestCase):
 
 class TestLoadRoster(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = _workspace_tmp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
 
     def test_registry_bom_and_extra_agents(self):
@@ -127,6 +139,62 @@ class TestLoadRoster(unittest.TestCase):
         sandbox = [a for a in roster if a["agent_id"] == "AKO_sandbox_probe_agent"][0]
         self.assertEqual(sandbox["status"], "sandbox")
 
+    def test_roster_filters_non_active_and_sandbox(self):
+        reg = self.tmp / "registry_filter"
+        reg.mkdir()
+        (reg / "active.json").write_text(json.dumps({
+            "agent_id": "AKO_active_agent", "status": "active",
+            "lifecycle_state": "production",
+        }), encoding="utf-8")
+        (reg / "standby.json").write_text(json.dumps({
+            "agent_id": "AKO_standby_agent", "status": "standby",
+            "lifecycle_state": "staging",
+        }), encoding="utf-8")
+        (reg / "orphan.json").write_text(json.dumps({
+            "agent_id": "AKO_orphan_agent", "status": "orphan",
+            "lifecycle_state": "staging",
+        }), encoding="utf-8")
+        cfg = {"probes": {
+            "include_statuses": ["active"],
+            "exclude_lifecycle_states": ["staging", "dormant"],
+            "include_extra_agents": False,
+            "extra_agents": {"AKO_sandbox_probe_agent": {
+                "registry_status": "sandbox",
+                "checks": [{"type": "port", "port": 59999}],
+            }},
+        }}
+        roster = hp.load_roster(reg, cfg)
+        self.assertEqual([a["agent_id"] for a in roster], ["AKO_active_agent"])
+
+    def test_quarantine_health_excluded_from_roster(self):
+        """2026-12-06：Clinic 隔离中的 active Agent 不进生产告警名册。"""
+        reg = self.tmp / "registry_quarantine"
+        reg.mkdir()
+        (reg / "ok.json").write_text(json.dumps({
+            "agent_id": "AKO_ok_agent", "status": "active", "lifecycle_state": "production",
+            "health": {"status": "healthy"},
+        }), encoding="utf-8")
+        (reg / "quarantined.json").write_text(json.dumps({
+            "agent_id": "AKO_sick_agent", "status": "active", "lifecycle_state": "production",
+            "health": {"status": "quarantine", "diagnosis_ref": "clinic:DS-test"},
+        }), encoding="utf-8")
+        cfg = {"probes": {"include_statuses": ["active"], "include_extra_agents": False}}
+        roster = hp.load_roster(reg, cfg)
+        self.assertEqual([a["agent_id"] for a in roster], ["AKO_ok_agent"])
+
+    def test_exclude_health_statuses_config_override(self):
+        """exclude_health_statuses 可覆盖默认隔离态排除集。"""
+        reg = self.tmp / "registry_override"
+        reg.mkdir()
+        (reg / "sick.json").write_text(json.dumps({
+            "agent_id": "AKO_sick_agent", "status": "active", "lifecycle_state": "production",
+            "health": {"status": "quarantine"},
+        }), encoding="utf-8")
+        cfg = {"probes": {"include_statuses": ["active"], "include_extra_agents": False,
+                          "exclude_health_statuses": []}}  # 不排除 → 应保留
+        roster = hp.load_roster(reg, cfg)
+        self.assertEqual([a["agent_id"] for a in roster], ["AKO_sick_agent"])
+
 
 class TestSpecForAgent(unittest.TestCase):
     def test_per_agent_override_beats_defaults(self):
@@ -140,7 +208,7 @@ class TestSpecForAgent(unittest.TestCase):
 
 class TestRealChecks(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = _workspace_tmp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
 
     def test_check_port_open_then_closed(self):
@@ -169,10 +237,37 @@ class TestRealChecks(unittest.TestCase):
         self.assertEqual(status, hp.STATUS_SKIPPED)
 
     def test_check_log_freshness_empty_dir(self):
+        """2026-12-06：空目录/仅占位文件证据不足 → skipped，不再判 fail。"""
         logs = (self.tmp / "logs")
         logs.mkdir()
         status, detail = hp.check_log_freshness(self.tmp, 24, now=T)
+        self.assertEqual(status, hp.STATUS_SKIPPED)
+        self.assertIn("占位", detail)
+
+    def test_check_log_freshness_ignores_gitkeep(self):
+        """占位 .gitkeep 的 mtime 不得被当作'最新日志'算出停更误报。"""
+        logs = self.tmp / "logs"
+        logs.mkdir()
+        gk = logs / ".gitkeep"
+        gk.write_text("", encoding="utf-8")
+        old_ts = (T - timedelta(hours=3084.8)).timestamp()
+        os.utime(gk, (old_ts, old_ts))
+        status, detail = hp.check_log_freshness(self.tmp, 24, now=T)
+        self.assertEqual(status, hp.STATUS_SKIPPED)
+        self.assertNotIn("3084", detail)
+
+    def test_check_log_freshness_real_log_still_counts(self):
+        """真实日志超阈值仍须判 fail —— 排除占位不得放水漏报真 DOWN。"""
+        logs = self.tmp / "logs"
+        logs.mkdir()
+        (logs / ".gitkeep").write_text("", encoding="utf-8")
+        f = logs / "main.log"
+        f.write_text("hello", encoding="utf-8")
+        old_ts = (T - timedelta(hours=48)).timestamp()
+        os.utime(f, (old_ts, old_ts))
+        status, detail = hp.check_log_freshness(self.tmp, 24, now=T)
         self.assertEqual(status, hp.STATUS_FAIL)
+        self.assertIn("main.log", detail)
 
     def test_check_heartbeat(self):
         fresh = {"health": {"last_heartbeat": (T - timedelta(minutes=10)).isoformat()}}
@@ -187,8 +282,11 @@ class TestRealChecks(unittest.TestCase):
     def test_check_process(self):
         status, _ = hp.check_process("python")
         self.assertEqual(status, hp.STATUS_PASS)
-        status, _ = hp.check_process("zzz_no_such_process_zzz")
+        status, detail = hp.check_process("zzz_no_such_process_zzz")
         self.assertEqual(status, hp.STATUS_FAIL)
+        # 2026-12-06：文案须中性，不得把探测受限写成"进程不存在"
+        self.assertIn("cmdline", detail)
+        self.assertNotIn("未发现匹配进程", detail)
 
 
 if __name__ == "__main__":
